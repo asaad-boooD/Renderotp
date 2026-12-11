@@ -178,8 +178,12 @@ async def inspect(url: str = ""):
         </style></head><body><h1>🕵️ مفتش الصفحات</h1>
         <form method="get"><input name="url" placeholder="https://real-site.com/en/registration" required> <button>فحص</button></form>
         </body></html>"""
-    if not url.startswith("http"):
-        raise HTTPException(400, "url must start with http")
+    url = url.strip()
+    if not url.startswith(("http://", "https://")):
+        if url.startswith("//"):
+            url = "https:" + url
+        else:
+            url = "https://" + url
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
