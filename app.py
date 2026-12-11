@@ -5,9 +5,11 @@ import io
 import os
 import tempfile
 import uuid
+import ipaddress
+import time
 from datetime import datetime
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse, FileResponse
 from playwright.async_api import async_playwright
 
@@ -158,6 +160,165 @@ function updateUI(d){
   if(d.results.length){dl.style.display='inline';dl.href='/download/'+currentJob;}
 }
 </script>
+
+  <div class="card">
+    <h2>🌐 مكتشف الراوترات (IP Range)</h2>
+    <p style="color:#94a3b8;font-size:13px">
+      يفحص نطاق IP ويعرض <b>الراوترات فقط</b> — الكشف عبر: العنوان، Server header، HTML، ومسار URL.
+    </p>
+
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0">
+      <button type="button" onclick="preset('192.168.1.0/24','80,443,8080,8443')"
+              style="padding:6px 10px;font-size:12px;background:#334155;color:#e2e8f0;border:none;border-radius:6px;cursor:pointer">🏠 192.168.1.x</button>
+      <button type="button" onclick="preset('192.168.0.0/24','80,443,8080,8443')"
+              style="padding:6px 10px;font-size:12px;background:#334155;color:#e2e8f0;border:none;border-radius:6px;cursor:pointer">🏠 192.168.0.x</button>
+      <button type="button" onclick="preset('10.0.0.0/24','80,443,8080,8443,8000,8888,9000')"
+              style="padding:6px 10px;font-size:12px;background:#334155;color:#e2e8f0;border:none;border-radius:6px;cursor:pointer">🏢 10.0.0.x</button>
+      <button type="button" onclick="preset('192.168.1.1/32','80,443,8080,8443')"
+              style="padding:6px 10px;font-size:12px;background:#334155;color:#e2e8f0;border:none;border-radius:6px;cursor:pointer">🎯 راوتر واحد</button>
+      <button type="button" onclick="preset('192.168.1.0/28','80,443')"
+              style="padding:6px 10px;font-size:12px;background:#334155;color:#e2e8f0;border:none;border-radius:6px;cursor:pointer">🔍 مثال سريع</button>
+    </div>
+
+    <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">
+      <div style="flex:1;min-width:220px">
+        <label style="font-size:12px;color:#94a3b8">IP Range (CIDR)</label>
+        <input type="text" id="scanCidr" placeholder="192.168.1.0/24"
+               oninput="document.getElementById('scanEstimate').textContent=estimateChecks()"
+               style="width:100%;padding:8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#e2e8f0">
+      </div>
+      <div style="flex:1;min-width:220px">
+        <label style="font-size:12px;color:#94a3b8">Ports</label>
+        <input type="text" id="scanPorts" placeholder="80,443,8080,8443"
+               oninput="document.getElementById('scanEstimate').textContent=estimateChecks()"
+               style="width:100%;padding:8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#e2e8f0">
+      </div>
+    </div>
+
+    <div id="scanEstimate" style="color:#fbbf24;font-size:12px;margin:10px 0;min-height:16px"></div>
+
+    <label style="display:block;color:#22c55e;font-size:13px;margin:8px 0;cursor:pointer">
+      <input type="checkbox" id="scanRoutersOnly" checked style="margin-left:6px">
+      🎯 عرض الراوترات فقط
+    </label>
+    <label style="display:block;color:#fbbf24;font-size:12px;margin:10px 0;cursor:pointer">
+      <input type="checkbox" id="scanAuth" style="margin-left:6px">
+      أُقرّ بأنني أملك هذه العناوين أو لديّ تفويض صريح بفحصها.
+    </label>
+
+    <button type="button" onclick="startScan()" id="scanBtn">▶️ بدء الفحص</button>
+
+    <div id="scanResult" class="status" style="display:none;margin-top:10px"></div>
+    <div id="scanWarn" style="color:#fbbf24;font-size:12px;margin-top:6px"></div>
+    <div id="scanProgress" style="color:#94a3b8;font-size:12px;margin-top:8px"></div>
+    <div id="scanGrid" style="margin-top:12px"></div>
+  </div>
+
+  <script>
+  let scanPollTimer = null;
+  function preset(cidr, ports){
+    document.getElementById('scanCidr').value = cidr;
+    document.getElementById('scanPorts').value = ports;
+    document.getElementById('scanEstimate').textContent = estimateChecks();
+  }
+  function estimateChecks(){
+    const cidr = document.getElementById('scanCidr').value.trim();
+    const ports = document.getElementById('scanPorts').value.trim();
+    if(!cidr || !ports) return '';
+    try {
+      const pfx = parseInt(cidr.split('/')[1]);
+      if(isNaN(pfx)) return '⚠️ صيغة CIDR غير صحيحة';
+      const hosts = Math.max(0, Math.pow(2, 32 - pfx) - 2);
+      let pcount = 0;
+      ports.split(',').forEach(function(p){
+        p = p.trim(); if(!p) return;
+        if(p.indexOf('-') > -1){
+          const ab = p.split('-'); const a = Number(ab[0]); const b = Number(ab[1]);
+          if(!isNaN(a) && !isNaN(b)) pcount += Math.abs(b - a) + 1;
+        } else if(!isNaN(Number(p))) pcount++;
+      });
+      const total = hosts * pcount;
+      const est = Math.ceil(total / 200);
+      let msg = '📊 ' + hosts.toLocaleString() + ' IP × ' + pcount + ' بورت = ' + total.toLocaleString() + ' فحص';
+      if(total > 20000) msg += '  ⚠️ يتجاوز الحد — سيُرفض';
+      else msg += '  ✅ تقدير: ~' + est + ' ثانية';
+      return msg;
+    } catch(e){ return ''; }
+  }
+  async function startScan(){
+    const cidr = document.getElementById('scanCidr').value.trim();
+    const ports = document.getElementById('scanPorts').value.trim();
+    const auth = document.getElementById('scanAuth').checked;
+    const routersOnly = document.getElementById('scanRoutersOnly').checked;
+    const btn = document.getElementById('scanBtn');
+    const out = document.getElementById('scanResult');
+    const warnEl = document.getElementById('scanWarn');
+    const prog = document.getElementById('scanProgress');
+    const grid = document.getElementById('scanGrid');
+    if(!auth){ out.style.display='block'; out.innerHTML='<div style="color:#ef4444">❌ يجب تأكيد التفويض</div>'; return; }
+    if(!cidr || !ports){ out.style.display='block'; out.innerHTML='<div style="color:#ef4444">❌ أدخل CIDR والبورتات</div>'; return; }
+    btn.disabled = true; btn.textContent = '⏳ جاري البدء...';
+    out.style.display = 'block'; out.innerHTML = '⏳ جاري تجهيز الفحص...';
+    prog.textContent = ''; grid.innerHTML = ''; warnEl.textContent = '';
+    try {
+      const r = await fetch('/scan/start', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({cidr: cidr, ports: ports, authorized: auth, routers_only: routersOnly})
+      });
+      const d = await r.json();
+      if(d.error){
+        out.innerHTML = '<div style="color:#ef4444">❌ ' + d.error + '</div>';
+        btn.disabled = false; btn.textContent = '▶️ بدء الفحص'; return;
+      }
+      out.innerHTML = '<div style="color:#22c55e">✅ بدأ الفحص — ' + d.total_checks.toLocaleString() + ' فحص | job: ' + d.job_id.slice(0,8) + '</div>';
+      if(scanPollTimer) clearInterval(scanPollTimer);
+      scanPollTimer = setInterval(function(){ pollScan(d.job_id); }, 2000);
+      pollScan(d.job_id);
+    } catch(e){
+      out.innerHTML = '<div style="color:#ef4444">❌ ' + e.message + '</div>';
+      btn.disabled = false; btn.textContent = '▶️ بدء الفحص';
+    }
+  }
+  async function pollScan(jobId){
+    try {
+      const r = await fetch('/scan/' + jobId);
+      const d = await r.json();
+      if(d.error) return;
+      const prog = document.getElementById('scanProgress');
+      const out  = document.getElementById('scanResult');
+      const warnEl = document.getElementById('scanWarn');
+      const grid = document.getElementById('scanGrid');
+      const btn  = document.getElementById('scanBtn');
+      if(d.warn) warnEl.textContent = '⚠️ ' + d.warn;
+      if(d.status === 'port-scan'){
+        const pct = d.total ? Math.round(d.done / d.total * 100) : 0;
+        prog.textContent = '🔍 فحص البورتات: ' + d.done.toLocaleString() + ' / ' + d.total.toLocaleString() + ' (' + pct + '%) — مفتوح: ' + d.open_count;
+      } else if(d.status === 'screenshots'){
+        prog.textContent = '📸 فحص الصفحات: ' + d.shot_done + ' / ' + d.total_shot + (d.routers_only ? ' — 🎯 مطابق: ' + d.matched : '');
+      } else if(d.status === 'done'){
+        prog.textContent = '✅ اكتمل — ' + (d.routers_only ? (d.matched + ' راوتر') : (d.open_count + ' هدف'));
+        out.innerHTML = '<div style="color:#22c55e">✅ انتهى — ' + d.results.length + ' نتيجة</div>';
+        btn.disabled = false; btn.textContent = '▶️ بدء الفحص';
+        if(scanPollTimer){ clearInterval(scanPollTimer); scanPollTimer = null; }
+      } else if(d.status === 'error'){
+        prog.innerHTML = '<span style="color:#ef4444">❌ ' + d.error + '</span>';
+        btn.disabled = false; btn.textContent = '▶️ بدء الفحص';
+        if(scanPollTimer){ clearInterval(scanPollTimer); scanPollTimer = null; }
+      }
+      if(d.results && d.results.length){
+        grid.innerHTML = d.results.map(function(r){
+          var head = '<div style="font-size:12px;color:#94a3b8">' + (r.url || (r.ip + ':' + r.port)) + '</div>';
+          if(r.match) head += '<div style="font-size:11px;color:#22c55e;margin:2px 0">🎯 ' + r.match + '</div>';
+          head += '<div style="font-size:13px;color:#e2e8f0;margin:4px 0">' + (r.title || '(بدون عنوان)') + '</div>';
+          var body = r.screenshot_b64
+            ? '<img src="data:image/png;base64,' + r.screenshot_b64 + '" style="max-width:100%;border-radius:4px;margin-top:6px">'
+            : '<div style="color:#ef4444;font-size:11px">' + (r.error || 'لا صورة') + '</div>';
+          return '<div style="background:#1e293b;border-radius:8px;padding:10px;margin:8px 0">' + head + body + '</div>';
+        }).join('');
+      }
+    } catch(e){ console.error('poll error', e); }
+  }
+  </script>
 </body>
 </html>
 """
@@ -514,6 +675,279 @@ async def _solve_captcha(page, solver):
                     });
                 }
             }""", token)
+
+
+
+# ==============================================================
+#  Router Scanner v2 — standalone
+# ==============================================================
+SCAN_JOBS = {}
+SCAN_MAX_CHECKS       = 20000
+SCAN_MAX_SCREENSHOTS  = 500
+SCAN_PORT_CONCURRENCY = 100
+SCAN_SHOT_CONCURRENCY = 3
+SCAN_PORT_TIMEOUT     = 2.0
+SCAN_PAGE_TIMEOUT     = 12000
+
+ROUTER_TITLE_SIGS = [
+    "router", "modem", "gateway", "tplink", "tp-link", "dlink", "d-link",
+    "netgear", "asus", "mikrotik", "ubiquiti", "huawei", "zte", "tenda",
+    "cisco", "linksys", "openwrt", "dd-wrt", "routeros", "edgeos",
+    "fritz", "archer", "nighthawk", "eero", "deco", "orbi",
+    "router login", "router admin", "webui", "web interface",
+    "router configuration", "router management", "totolink", "comfast",
+]
+ROUTER_STRONG_SERVER = ["mikrotik", "routeros", "dd-wrt", "openwrt",
+                        "micro_httpd", "goahead-webs", "rompager", "mini_httpd"]
+ROUTER_WEAK_SERVER   = ["thttpd", "boa", "lighttpd", "httpd", "webserver"]
+ROUTER_HTML_SIGS = [
+    "routeros", "mikrotik", "tp-link", "tplink", "d-link", "dlink",
+    "netgear", "asus router", "cgi-bin/luci", "login.cgi",
+    "goahead-webs", "rompager", "webproc", "dd-wrt", "openwrt",
+    "archer c", "nighthawk", "fritz!box", "asuswrt", "huawei",
+    "zte corporation", "tenda", "totolink", "mercury", "comfast",
+    "router password", "admin password",
+]
+ROUTER_PATH_HINTS = ["/cgi-bin/luci", "/login.cgi", "/cgi-bin/webproc",
+                     "/setup.cgi", "/goform/", "/cgi-bin/admin", "/cgi-bin/home"]
+
+
+def _detect_router(title, html, headers, final_url=None):
+    t = (title or "").lower()
+    h = (html or "").lower()[:30000]
+    srv = (headers.get("server") or "").lower() if headers else ""
+    www = (headers.get("www-authenticate") or "").lower() if headers else ""
+    if any(k in www for k in ("router", "modem", "gateway")):
+        return True, "WWW-Authenticate: " + www[:60]
+    for sig in ROUTER_TITLE_SIGS:
+        if sig in t:
+            return True, "title: " + sig
+    for sig in ROUTER_STRONG_SERVER:
+        if sig in srv:
+            return True, "server: " + sig
+    for sig in ROUTER_WEAK_SERVER:
+        if sig in srv:
+            for s2 in ROUTER_TITLE_SIGS:
+                if s2 in t:
+                    return True, "server " + sig + " + title " + s2
+            for m in ROUTER_HTML_SIGS:
+                if m in h:
+                    return True, "server " + sig + " + html " + m
+    for marker in ROUTER_HTML_SIGS:
+        if marker in h:
+            return True, "html: " + marker
+    if final_url:
+        u = final_url.lower()
+        for path in ROUTER_PATH_HINTS:
+            if path in u:
+                return True, "path: " + path
+    return False, None
+
+
+def _parse_ports(spec):
+    out = set()
+    for raw in (spec or "").split(","):
+        raw = raw.strip()
+        if not raw:
+            continue
+        if "-" in raw:
+            a, b = raw.split("-", 1)
+            a, b = int(a), int(b)
+            if a > b:
+                a, b = b, a
+            out.update(range(a, b + 1))
+        else:
+            out.add(int(raw))
+    return sorted(x for x in out if 1 <= x <= 65535)
+
+
+def _parse_cidr(spec):
+    net = ipaddress.ip_network((spec or "").strip(), strict=False)
+    if net.num_addresses <= 2:
+        return [str(net.network_address)]
+    return [str(ip) for ip in net.hosts()]
+
+
+async def _port_open(ip, port, timeout=SCAN_PORT_TIMEOUT):
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(ip, port), timeout=timeout)
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+async def _scan_worker(job_id, ips, ports, routers_only):
+    job = SCAN_JOBS.get(job_id)
+    if not job:
+        return
+    try:
+        job["status"] = "port-scan"
+        job["total"] = len(ips) * len(ports)
+        job["done"] = 0
+        sem = asyncio.Semaphore(SCAN_PORT_CONCURRENCY)
+        lock = asyncio.Lock()
+
+        async def check(ip, port):
+            async with sem:
+                try:
+                    if await _port_open(ip, port):
+                        async with lock:
+                            job["open"].append((ip, port))
+                finally:
+                    async with lock:
+                        job["done"] += 1
+
+        await asyncio.gather(*[check(ip, port) for ip in ips for port in ports])
+        if not job["open"]:
+            job["status"] = "done"
+            job["finished_at"] = time.time()
+            return
+        if len(job["open"]) > SCAN_MAX_SCREENSHOTS:
+            job["warn"] = (f"الأهداف المفتوحة {len(job['open'])} > "
+                           f"{SCAN_MAX_SCREENSHOTS} — سيُفحص أول {SCAN_MAX_SCREENSHOTS} فقط")
+            job["open"] = job["open"][:SCAN_MAX_SCREENSHOTS]
+
+        job["status"] = "screenshots"
+        job["total_shot"] = len(job["open"])
+        job["shot_done"] = 0
+
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+            )
+            try:
+                context = await browser.new_context(
+                    viewport={"width": 1280, "height": 720},
+                    ignore_https_errors=True,
+                )
+                sem2 = asyncio.Semaphore(SCAN_SHOT_CONCURRENCY)
+
+                async def process(ip, port):
+                    async with sem2:
+                        res = {"ip": ip, "port": port, "url": None,
+                               "title": None, "screenshot_b64": None,
+                               "error": None, "match": None}
+                        try:
+                            for scheme in ("http", "https"):
+                                url = f"{scheme}://{ip}:{port}"
+                                page = None
+                                try:
+                                    page = await context.new_page()
+                                    resp = await page.goto(
+                                        url, wait_until="domcontentloaded",
+                                        timeout=SCAN_PAGE_TIMEOUT)
+                                    title = await page.title()
+                                    headers = dict(resp.headers) if resp else {}
+                                    html = await page.content()
+                                    final_url = page.url
+                                    if routers_only:
+                                        is_r, reason = _detect_router(
+                                            title, html, headers, final_url)
+                                        if not is_r:
+                                            continue
+                                        res["match"] = reason
+                                    buf = await page.screenshot(full_page=False)
+                                    res["screenshot_b64"] = base64.b64encode(buf).decode()
+                                    res["url"] = url
+                                    res["title"] = title
+                                    break
+                                except Exception as e:
+                                    res["error"] = str(e)[:200]
+                                finally:
+                                    if page:
+                                        try:
+                                            await page.close()
+                                        except Exception:
+                                            pass
+                        finally:
+                            async with lock:
+                                job["shot_done"] += 1
+                                if routers_only and not res.get("match"):
+                                    pass
+                                else:
+                                    job["results"].append(res)
+                                    if routers_only and res.get("match"):
+                                        job["matched"] = job.get("matched", 0) + 1
+
+                await asyncio.gather(*[process(ip, port) for ip, port in job["open"]])
+            finally:
+                await browser.close()
+
+        job["status"] = "done"
+        job["finished_at"] = time.time()
+    except Exception as e:
+        job["status"] = "error"
+        job["error"] = str(e)[:500]
+        job["finished_at"] = time.time()
+
+
+@app.post("/scan/start")
+async def scan_start(request: Request):
+    data = await request.json()
+    cidr         = (data.get("cidr") or "").strip()
+    ports_s      = (data.get("ports") or "").strip()
+    authorized   = bool(data.get("authorized"))
+    routers_only = bool(data.get("routers_only", True))
+    if not authorized:
+        return {"error": "يجب تأكيد التفويض قبل البدء"}
+    if not cidr or not ports_s:
+        return {"error": "أدخل IP Range والبورتات"}
+    try:
+        ips   = _parse_cidr(cidr)
+        ports = _parse_ports(ports_s)
+    except Exception as e:
+        return {"error": f"مدخلات غير صحيحة: {e}"}
+    if not ips:
+        return {"error": "لا توجد عناوين IP"}
+    if not ports:
+        return {"error": "لا توجد بورتات صالحة"}
+    total = len(ips) * len(ports)
+    if total > SCAN_MAX_CHECKS:
+        return {"error": (f"عدد الفحوصات {total:,} يتجاوز الحد {SCAN_MAX_CHECKS:,}")}
+    if len(SCAN_JOBS) > 30:
+        done = sorted(
+            [(jid, j) for jid, j in SCAN_JOBS.items()
+             if j.get("status") in ("done", "error")],
+            key=lambda x: x[1].get("created_at", 0),
+        )
+        for jid, _ in done[: max(0, len(SCAN_JOBS) - 30)]:
+            SCAN_JOBS.pop(jid, None)
+    job_id = str(uuid.uuid4())
+    SCAN_JOBS[job_id] = {
+        "status": "starting", "done": 0, "total": 0, "open": [],
+        "results": [], "error": None, "warn": None,
+        "created_at": time.time(),
+        "ip_count": len(ips), "port_count": len(ports),
+        "total_shot": 0, "shot_done": 0, "matched": 0,
+        "routers_only": routers_only,
+    }
+    asyncio.create_task(_scan_worker(job_id, ips, ports, routers_only))
+    return {"job_id": job_id, "ip_count": len(ips),
+            "port_count": len(ports), "total_checks": total,
+            "routers_only": routers_only}
+
+
+@app.get("/scan/{job_id}")
+async def scan_status(job_id: str):
+    job = SCAN_JOBS.get(job_id)
+    if not job:
+        return {"error": "not found"}
+    return {
+        "status": job["status"], "done": job["done"], "total": job["total"],
+        "open_count": len(job["open"]), "total_shot": job["total_shot"],
+        "shot_done": job["shot_done"], "matched": job.get("matched", 0),
+        "routers_only": job.get("routers_only", True), "warn": job.get("warn"),
+        "results": job["results"], "error": job["error"],
+        "ip_count": job["ip_count"], "port_count": job["port_count"],
+    }
+
 
 
 if __name__ == "__main__":
