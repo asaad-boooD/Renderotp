@@ -161,189 +161,42 @@ function updateUI(d){
 }
 </script>
 
-  <div class="card">
-    <h2>🌐 مكتشف الراوترات (IP Range)</h2>
-    <p style="color:#94a3b8;font-size:13px">
-      يفحص نطاق IP ويعرض <b>الراوترات فقط</b> — الكشف عبر: العنوان، Server header، HTML، ومسار URL.
-    </p>
-
-    <div style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0">
-      <button type="button" onclick="preset('192.168.1.0/24','80,443,8080,8443')"
-              style="padding:6px 10px;font-size:12px;background:#334155;color:#e2e8f0;border:none;border-radius:6px;cursor:pointer">🏠 192.168.1.x</button>
-      <button type="button" onclick="preset('192.168.0.0/24','80,443,8080,8443')"
-              style="padding:6px 10px;font-size:12px;background:#334155;color:#e2e8f0;border:none;border-radius:6px;cursor:pointer">🏠 192.168.0.x</button>
-      <button type="button" onclick="preset('10.0.0.0/24','80,443,8080,8443,8000,8888,9000')"
-              style="padding:6px 10px;font-size:12px;background:#334155;color:#e2e8f0;border:none;border-radius:6px;cursor:pointer">🏢 10.0.0.x</button>
-      <button type="button" onclick="preset('192.168.1.1/32','80,443,8080,8443')"
-              style="padding:6px 10px;font-size:12px;background:#334155;color:#e2e8f0;border:none;border-radius:6px;cursor:pointer">🎯 راوتر واحد</button>
-      <button type="button" onclick="preset('192.168.1.0/28','80,443')"
-              style="padding:6px 10px;font-size:12px;background:#334155;color:#e2e8f0;border:none;border-radius:6px;cursor:pointer">🔍 مثال سريع</button>
-    </div>
-
-    <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">
-      <div style="flex:1;min-width:220px">
-        <label style="font-size:12px;color:#94a3b8">IP Range (CIDR)</label>
-        <input type="text" id="scanCidr" placeholder="192.168.1.0/24"
-               oninput="document.getElementById('scanEstimate').textContent=estimateChecks()"
-               style="width:100%;padding:8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#e2e8f0">
-      </div>
-      <div style="flex:1;min-width:220px">
-        <label style="font-size:12px;color:#94a3b8">Ports</label>
-        <input type="text" id="scanPorts" placeholder="80,443,8080,8443"
-               oninput="document.getElementById('scanEstimate').textContent=estimateChecks()"
-               style="width:100%;padding:8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#e2e8f0">
-      </div>
-    </div>
-
-    <div id="scanEstimate" style="color:#fbbf24;font-size:12px;margin:10px 0;min-height:16px"></div>
-
-    <label style="display:block;color:#22c55e;font-size:13px;margin:8px 0;cursor:pointer">
-      <input type="checkbox" id="scanRoutersOnly" checked style="margin-left:6px">
-      🎯 عرض الراوترات فقط
-    </label>
-    <label style="display:block;color:#fbbf24;font-size:12px;margin:10px 0;cursor:pointer">
-      <input type="checkbox" id="scanAuth" style="margin-left:6px">
-      أُقرّ بأنني أملك هذه العناوين أو لديّ تفويض صريح بفحصها.
-    </label>
-
-    <button type="button" onclick="startScan()" id="scanBtn">▶️ بدء الفحص</button>
-
-    <div id="scanResult" class="status" style="display:none;margin-top:10px"></div>
-    <div id="scanWarn" style="color:#fbbf24;font-size:12px;margin-top:6px"></div>
-    <div id="scanProgress" style="color:#94a3b8;font-size:12px;margin-top:8px"></div>
-    <div id="scanGrid" style="margin-top:12px"></div>
-  </div>
-
-  <script>
-  let scanPollTimer = null;
-  function preset(cidr, ports){
-    document.getElementById('scanCidr').value = cidr;
-    document.getElementById('scanPorts').value = ports;
-    document.getElementById('scanEstimate').textContent = estimateChecks();
-  }
-  function estimateChecks(){
-    const cidr = document.getElementById('scanCidr').value.trim();
-    const ports = document.getElementById('scanPorts').value.trim();
-    if(!cidr || !ports) return '';
-    try {
-      const pfx = parseInt(cidr.split('/')[1]);
-      if(isNaN(pfx)) return '⚠️ صيغة CIDR غير صحيحة';
-      const hosts = Math.max(0, Math.pow(2, 32 - pfx) - 2);
-      let pcount = 0;
-      ports.split(',').forEach(function(p){
-        p = p.trim(); if(!p) return;
-        if(p.indexOf('-') > -1){
-          const ab = p.split('-'); const a = Number(ab[0]); const b = Number(ab[1]);
-          if(!isNaN(a) && !isNaN(b)) pcount += Math.abs(b - a) + 1;
-        } else if(!isNaN(Number(p))) pcount++;
-      });
-      const total = hosts * pcount;
-      const est = Math.ceil(total / 200);
-      let msg = '📊 ' + hosts.toLocaleString() + ' IP × ' + pcount + ' بورت = ' + total.toLocaleString() + ' فحص';
-      if(total > 20000) msg += '  ⚠️ يتجاوز الحد — سيُرفض';
-      else msg += '  ✅ تقدير: ~' + est + ' ثانية';
-      return msg;
-    } catch(e){ return ''; }
-  }
-  async function startScan(){
-    const cidr = document.getElementById('scanCidr').value.trim();
-    const ports = document.getElementById('scanPorts').value.trim();
-    const auth = document.getElementById('scanAuth').checked;
-    const routersOnly = document.getElementById('scanRoutersOnly').checked;
-    const btn = document.getElementById('scanBtn');
-    const out = document.getElementById('scanResult');
-    const warnEl = document.getElementById('scanWarn');
-    const prog = document.getElementById('scanProgress');
-    const grid = document.getElementById('scanGrid');
-    if(!auth){ out.style.display='block'; out.innerHTML='<div style="color:#ef4444">❌ يجب تأكيد التفويض</div>'; return; }
-    if(!cidr || !ports){ out.style.display='block'; out.innerHTML='<div style="color:#ef4444">❌ أدخل CIDR والبورتات</div>'; return; }
-    btn.disabled = true; btn.textContent = '⏳ جاري البدء...';
-    out.style.display = 'block'; out.innerHTML = '⏳ جاري تجهيز الفحص...';
-    prog.textContent = ''; grid.innerHTML = ''; warnEl.textContent = '';
-    try {
-      const r = await fetch('/scan/start', {
-        method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({cidr: cidr, ports: ports, authorized: auth, routers_only: routersOnly})
-      });
-      const d = await r.json();
-      if(d.error){
-        out.innerHTML = '<div style="color:#ef4444">❌ ' + d.error + '</div>';
-        btn.disabled = false; btn.textContent = '▶️ بدء الفحص'; return;
-      }
-      out.innerHTML = '<div style="color:#22c55e">✅ بدأ الفحص — ' + d.total_checks.toLocaleString() + ' فحص | job: ' + d.job_id.slice(0,8) + '</div>';
-      if(scanPollTimer) clearInterval(scanPollTimer);
-      scanPollTimer = setInterval(function(){ pollScan(d.job_id); }, 2000);
-      pollScan(d.job_id);
-    } catch(e){
-      out.innerHTML = '<div style="color:#ef4444">❌ ' + e.message + '</div>';
-      btn.disabled = false; btn.textContent = '▶️ بدء الفحص';
-    }
-  }
-  async function pollScan(jobId){
-    try {
-      const r = await fetch('/scan/' + jobId);
-      const d = await r.json();
-      if(d.error) return;
-      const prog = document.getElementById('scanProgress');
-      const out  = document.getElementById('scanResult');
-      const warnEl = document.getElementById('scanWarn');
-      const grid = document.getElementById('scanGrid');
-      const btn  = document.getElementById('scanBtn');
-      if(d.warn) warnEl.textContent = '⚠️ ' + d.warn;
-      if(d.status === 'port-scan'){
-        const pct = d.total ? Math.round(d.done / d.total * 100) : 0;
-        prog.textContent = '🔍 فحص البورتات: ' + d.done.toLocaleString() + ' / ' + d.total.toLocaleString() + ' (' + pct + '%) — مفتوح: ' + d.open_count;
-      } else if(d.status === 'screenshots'){
-        prog.textContent = '📸 فحص الصفحات: ' + d.shot_done + ' / ' + d.total_shot + (d.routers_only ? ' — 🎯 مطابق: ' + d.matched : '');
-      } else if(d.status === 'done'){
-        prog.textContent = '✅ اكتمل — ' + (d.routers_only ? (d.matched + ' راوتر') : (d.open_count + ' هدف'));
-        out.innerHTML = '<div style="color:#22c55e">✅ انتهى — ' + d.results.length + ' نتيجة</div>';
-        btn.disabled = false; btn.textContent = '▶️ بدء الفحص';
-        if(scanPollTimer){ clearInterval(scanPollTimer); scanPollTimer = null; }
-      } else if(d.status === 'error'){
-        prog.innerHTML = '<span style="color:#ef4444">❌ ' + d.error + '</span>';
-        btn.disabled = false; btn.textContent = '▶️ بدء الفحص';
-        if(scanPollTimer){ clearInterval(scanPollTimer); scanPollTimer = null; }
-      }
-      if(d.results && d.results.length){
-        grid.innerHTML = d.results.map(function(r){
-          var head = '<div style="font-size:12px;color:#94a3b8">' + (r.url || (r.ip + ':' + r.port)) + '</div>';
-          if(r.match) head += '<div style="font-size:11px;color:#22c55e;margin:2px 0">🎯 ' + r.match + '</div>';
-          head += '<div style="font-size:13px;color:#e2e8f0;margin:4px 0">' + (r.title || '(بدون عنوان)') + '</div>';
-          var body = r.screenshot_b64
-            ? '<img src="data:image/png;base64,' + r.screenshot_b64 + '" style="max-width:100%;border-radius:4px;margin-top:6px">'
-            : '<div style="color:#ef4444;font-size:11px">' + (r.error || 'لا صورة') + '</div>';
-          return '<div style="background:#1e293b;border-radius:8px;padding:10px;margin:8px 0">' + head + body + '</div>';
-        }).join('');
-      }
-    } catch(e){ console.error('poll error', e); }
-  }
-  </script>
   <style>
-    .scan-preset { padding: 6px 12px; font-size: 12px; background: #1e293b; color: #e2e8f0;
-      border: 1px solid #334155; border-radius: 6px; cursor: pointer; transition: all .2s; }
-    .scan-preset:hover { background: #334155; border-color: #3b82f6; }
-    .scan-shot-card { background: #1e293b; border-radius: 8px; padding: 10px;
-      border: 1px solid #334155; overflow: hidden; }
-    .scan-shot-card img { width: 100%; border-radius: 6px; margin-top: 6px; display: block; }
+    .scan-preset{padding:6px 12px;font-size:12px;background:#1e293b;color:#e2e8f0;
+      border:1px solid #334155;border-radius:6px;cursor:pointer;transition:all .2s;font-family:inherit}
+    .scan-preset:hover{background:#334155;border-color:#3b82f6}
+    .scan-btn{width:100%;padding:12px;border-radius:8px;border:none;
+      background:linear-gradient(135deg,#3b82f6,#8b5cf6);color:#fff;
+      font-size:15px;font-weight:600;cursor:pointer;transition:opacity .2s;font-family:inherit}
+    .scan-btn:hover:not(:disabled){opacity:.9}
+    .scan-btn:disabled{opacity:.5;cursor:not-allowed}
+    .ip-item{background:#0f172a;border:1px solid #334155;border-radius:8px;
+      padding:10px 12px;cursor:pointer;transition:all .15s;
+      display:flex;align-items:center;gap:10px}
+    .ip-item:hover{border-color:#3b82f6;background:#1e293b;transform:translateY(-1px)}
+    .ip-item .ip-icon{font-size:20px;flex-shrink:0;width:24px;text-align:center}
+    .ip-item .ip-info{flex:1;min-width:0}
+    .ip-item .ip-addr{color:#60a5fa;font-family:monospace;font-size:13px;font-weight:600}
+    .ip-item .ip-title{color:#94a3b8;font-size:11px;margin-top:2px;
+      white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   </style>
 
   <div class="card">
-    <h2>🌐 فحص IP + سكرين شوت</h2>
-    <p style="color:#94a3b8;font-size:13px;margin-bottom:14px">
-      يفتح كل عناوين النطاق على البورت المحدد ويعرض لقطة شاشة للصفحات التي تستجيب.
+    <h2 style="margin:0 0 4px">🌐 فحص IP Range + سكرين شوت</h2>
+    <p style="color:#94a3b8;font-size:13px;margin:0 0 16px">
+      يفحص كل IP على البورت المحدد. اضغط على أي IP في القائمة لعرض صورته.
     </p>
 
-    <div style="display:grid;grid-template-columns:2fr 1fr;gap:10px;margin-bottom:12px">
+    <div style="display:grid;grid-template-columns:2fr 1fr;gap:10px;margin-bottom:10px">
       <div>
         <label style="font-size:12px;color:#94a3b8;display:block;margin-bottom:4px">IP Range (CIDR)</label>
         <input type="text" id="scanCidr" placeholder="192.168.1.0/24" oninput="updateEstimate()"
-               style="width:100%;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;font-size:14px">
+               style="width:100%;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;font-size:14px;outline:none;box-sizing:border-box">
       </div>
       <div>
         <label style="font-size:12px;color:#94a3b8;display:block;margin-bottom:4px">Port</label>
-        <input type="text" id="scanPorts" value="80" placeholder="80" oninput="updateEstimate()"
-               style="width:100%;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;font-size:14px">
+        <input type="text" id="scanPorts" value="80" oninput="updateEstimate()"
+               style="width:100%;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;font-size:14px;outline:none;box-sizing:border-box">
       </div>
     </div>
 
@@ -361,25 +214,36 @@ function updateUI(d){
       أُقرّ بأنني أملك هذه العناوين أو لديّ تفويض صريح بفحصها.
     </label>
 
-    <button type="button" onclick="startScan()" id="scanBtn"
-            style="width:100%;padding:12px;border-radius:8px;border:none;background:linear-gradient(135deg,#3b82f6,#8b5cf6);color:#fff;font-size:15px;font-weight:600;cursor:pointer">
-      ▶️ بدء الفحص
-    </button>
+    <button type="button" onclick="startScan()" id="scanBtn" class="scan-btn">▶️ بدء الفحص</button>
 
-    <div id="scanResult" style="display:none;margin-top:14px;padding:10px;border-radius:8px;background:#0f172a"></div>
+    <div id="scanResult" style="display:none;margin-top:12px;padding:10px;border-radius:8px;background:#0f172a;font-size:13px"></div>
     <div id="scanProgressWrap" style="display:none;margin-top:14px">
       <div style="background:#0f172a;border-radius:8px;overflow:hidden;height:8px">
         <div id="scanProgressFill" style="height:100%;background:linear-gradient(90deg,#3b82f6,#22c55e);width:0%;transition:width .4s ease"></div>
       </div>
-      <div id="scanProgress" style="color:#94a3b8;font-size:13px;margin-top:8px"></div>
+      <div id="scanProgress" style="color:#94a3b8;font-size:12px;margin-top:8px"></div>
     </div>
     <div id="scanWarn" style="color:#fbbf24;font-size:12px;margin-top:8px"></div>
-    <div id="scanGrid" style="margin-top:16px;display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px"></div>
+
+    <div id="scanGrid" style="margin-top:16px;display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px"></div>
+  </div>
+
+  <div id="shotModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.88);z-index:9999;align-items:center;justify-content:center;padding:20px">
+    <div style="background:#1e293b;border-radius:12px;max-width:95vw;max-height:95vh;overflow:hidden;display:flex;flex-direction:column;box-shadow:0 20px 60px rgba(0,0,0,.5)">
+      <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid #334155;gap:16px">
+        <span id="modalTitle" style="color:#e2e8f0;font-size:14px;font-weight:600;font-family:monospace"></span>
+        <button onclick="closeModal()" style="background:none;border:none;color:#94a3b8;font-size:26px;cursor:pointer;padding:0;line-height:1;font-family:inherit">×</button>
+      </div>
+      <div style="overflow:auto;flex:1;background:#0f172a">
+        <img id="modalImg" style="display:block;max-width:100%;max-height:78vh;margin:0 auto">
+      </div>
+    </div>
   </div>
 
   <script>
   let scanPollTimer = null;
   let scanLastCount = 0;
+  let scanShots = {};
 
   function preset(cidr, ports){
     document.getElementById('scanCidr').value = cidr;
@@ -393,7 +257,7 @@ function updateUI(d){
     if(!cidr || !ports){ el.textContent = ''; return; }
     try {
       const pfx = parseInt(cidr.split('/')[1]);
-      if(isNaN(pfx)){ el.textContent = '⚠️ صيغة CIDR غير صحيحة'; return; }
+      if(isNaN(pfx)){ el.textContent = '⚠️ صيغة CIDR غير صحيحة'; el.style.color = '#ef4444'; return; }
       const hosts = Math.max(0, Math.pow(2, 32 - pfx) - 2);
       let pcount = 0;
       ports.split(',').forEach(function(p){
@@ -414,6 +278,7 @@ function updateUI(d){
       }
     } catch(e){ el.textContent = ''; }
   }
+
   async function startScan(){
     const cidr = document.getElementById('scanCidr').value.trim();
     const ports = document.getElementById('scanPorts').value.trim() || '80';
@@ -425,33 +290,37 @@ function updateUI(d){
     const prog = document.getElementById('scanProgress');
     const grid = document.getElementById('scanGrid');
     const warnEl = document.getElementById('scanWarn');
-    if(!auth){ out.style.display='block'; out.innerHTML='<div style="color:#ef4444">❌ يجب تأكيد التفويض</div>'; return; }
-    if(!cidr){ out.style.display='block'; out.innerHTML='<div style="color:#ef4444">❌ أدخل CIDR</div>'; return; }
+
+    if(!auth){ out.style.display='block'; out.innerHTML='<span style="color:#ef4444">❌ يجب تأكيد التفويض</span>'; return; }
+    if(!cidr){ out.style.display='block'; out.innerHTML='<span style="color:#ef4444">❌ أدخل CIDR</span>'; return; }
+
     btn.disabled = true; btn.textContent = '⏳ جاري البدء...';
     out.style.display = 'block'; out.innerHTML = '⏳ جاري تجهيز الفحص...';
     progWrap.style.display = 'block'; progFill.style.width = '0%';
     prog.textContent = ''; grid.innerHTML = ''; warnEl.textContent = '';
-    scanLastCount = 0;
+    scanLastCount = 0; scanShots = {};
     if(scanPollTimer) clearInterval(scanPollTimer);
+
     try {
       const r = await fetch('/scan/start', {
-        method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({cidr: cidr, ports: ports, authorized: auth})
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({cidr:cidr, ports:ports, authorized:auth, routers_only:false})
       });
       const d = await r.json();
       if(d.error){
-        out.innerHTML = '<div style="color:#ef4444">❌ ' + d.error + '</div>';
+        out.innerHTML = '<span style="color:#ef4444">❌ ' + d.error + '</span>';
         btn.disabled = false; btn.textContent = '▶️ بدء الفحص'; progWrap.style.display = 'none';
         return;
       }
-      out.innerHTML = '<div style="color:#22c55e">✅ بدأ الفحص — ' + d.total_checks.toLocaleString() + ' فحص</div>';
+      out.innerHTML = '<span style="color:#22c55e">✅ بدأ الفحص — ' + d.total_checks.toLocaleString() + ' فحص</span>';
       scanPollTimer = setInterval(function(){ pollScan(d.job_id); }, 2000);
       pollScan(d.job_id);
     } catch(e){
-      out.innerHTML = '<div style="color:#ef4444">❌ ' + e.message + '</div>';
+      out.innerHTML = '<span style="color:#ef4444">❌ ' + e.message + '</span>';
       btn.disabled = false; btn.textContent = '▶️ بدء الفحص'; progWrap.style.display = 'none';
     }
   }
+
   async function pollScan(jobId){
     try {
       const r = await fetch('/scan/' + jobId + '?since=' + scanLastCount);
@@ -463,19 +332,21 @@ function updateUI(d){
       const warnEl = document.getElementById('scanWarn');
       const grid = document.getElementById('scanGrid');
       const btn = document.getElementById('scanBtn');
+
       if(d.warn) warnEl.textContent = '⚠️ ' + d.warn;
+
       if(d.status === 'port-scan'){
         const pct = d.total ? Math.round(d.done / d.total * 100) : 0;
         prog.textContent = '🔍 فحص البورتات: ' + d.done.toLocaleString() + ' / ' + d.total.toLocaleString() + ' (' + pct + '%) — مفتوح: ' + d.open_count;
         progFill.style.width = (pct * 0.4) + '%';
       } else if(d.status === 'screenshots'){
         const pct = d.total_shot ? Math.round(d.shot_done / d.total_shot * 100) : 0;
-        prog.textContent = '📸 سكرين شوت: ' + d.shot_done + ' / ' + d.total_shot + ' (' + pct + '%)';
+        prog.textContent = '📸 تصوير الصفحات: ' + d.shot_done + ' / ' + d.total_shot + ' (' + pct + '%)';
         progFill.style.width = (40 + pct * 0.6) + '%';
       } else if(d.status === 'done'){
-        prog.textContent = '✅ اكتمل — ' + d.results_total + ' صورة';
+        prog.textContent = '✅ اكتمل — ' + (d.results_total || d.results.length) + ' نتيجة';
         progFill.style.width = '100%';
-        out.innerHTML = '<div style="color:#22c55e">✅ انتهى الفحص — ' + d.results_total + ' نتيجة</div>';
+        out.innerHTML = '<span style="color:#22c55e">✅ انتهى الفحص — اضغط على أي IP لعرض صورته</span>';
         btn.disabled = false; btn.textContent = '▶️ بدء الفحص';
         if(scanPollTimer){ clearInterval(scanPollTimer); scanPollTimer = null; }
       } else if(d.status === 'error'){
@@ -483,32 +354,64 @@ function updateUI(d){
         btn.disabled = false; btn.textContent = '▶️ بدء الفحص';
         if(scanPollTimer){ clearInterval(scanPollTimer); scanPollTimer = null; }
       }
+
       if(d.results && d.results.length){
         scanLastCount += d.results.length;
-        const html = d.results.map(function(r){
-          const title = r.title ? escapeHtml(r.title) : '(بدون عنوان)';
-          const url = escapeHtml(r.url || (r.ip + ':' + r.port));
-          let imgHtml;
-          if(r.screenshot_b64){
-            imgHtml = '<img src="data:' + (r.screenshot_mime || 'image/jpeg') + ';base64,' + r.screenshot_b64 + '">';
-          } else {
-            imgHtml = '<div style="color:#ef4444;font-size:11px;padding:10px;background:#0f172a;border-radius:6px;margin-top:6px">' +
-                      escapeHtml(r.error || 'فشل التصوير') + '</div>';
-          }
-          return '<div class="scan-shot-card">' +
-                 '<div style="font-size:11px;color:#64748b;font-family:monospace">' + url + '</div>' +
-                 '<div style="font-size:13px;color:#e2e8f0;margin:4px 0;font-weight:500">' + title + '</div>' +
-                 imgHtml + '</div>';
-        }).join('');
-        grid.insertAdjacentHTML('beforeend', html);
+        d.results.forEach(function(r){ addResult(r); });
       }
     } catch(e){ console.error('poll error', e); }
   }
+
+  function addResult(r){
+    const key = r.ip + ':' + r.port;
+    if(scanShots[key]) return;
+    scanShots[key] = {
+      title: r.title || '',
+      url: r.url || '',
+      b64: r.screenshot_b64 || '',
+      mime: r.screenshot_mime || 'image/jpeg',
+      error: r.error || ''
+    };
+    const icon = r.screenshot_b64 ? '✅' : '❌';
+    const title = r.title ? escapeHtml(r.title) : (r.error ? escapeHtml(r.error) : '(بدون عنوان)');
+    const div = document.createElement('div');
+    div.className = 'ip-item';
+    div.onclick = function(){ showShot(key); };
+    div.innerHTML =
+      '<span class="ip-icon">' + icon + '</span>' +
+      '<div class="ip-info">' +
+        '<div class="ip-addr">' + escapeHtml(r.ip) + ':' + r.port + '</div>' +
+        '<div class="ip-title">' + title + '</div>' +
+      '</div>';
+    document.getElementById('scanGrid').appendChild(div);
+  }
+
+  function showShot(key){
+    const d = scanShots[key];
+    if(!d) return;
+    const modal = document.getElementById('shotModal');
+    const img = document.getElementById('modalImg');
+    const title = document.getElementById('modalTitle');
+    title.textContent = key + (d.title ? ' — ' + d.title : '');
+    if(d.b64){
+      img.src = 'data:' + d.mime + ';base64,' + d.b64;
+      img.style.display = 'block';
+    } else {
+      img.style.display = 'none';
+      title.textContent = key + ' — ❌ ' + (d.error || 'لا توجد صورة');
+    }
+    modal.style.display = 'flex';
+  }
+
+  function closeModal(){ document.getElementById('shotModal').style.display = 'none'; }
   function escapeHtml(s){
     return String(s).replace(/[&<>"']/g, function(c){
       return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
     });
   }
+  document.addEventListener('keydown', function(e){
+    if(e.key === 'Escape') closeModal();
+  });
   </script>
 
 </body>
