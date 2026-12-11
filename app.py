@@ -319,6 +319,198 @@ function updateUI(d){
     } catch(e){ console.error('poll error', e); }
   }
   </script>
+  <style>
+    .scan-preset { padding: 6px 12px; font-size: 12px; background: #1e293b; color: #e2e8f0;
+      border: 1px solid #334155; border-radius: 6px; cursor: pointer; transition: all .2s; }
+    .scan-preset:hover { background: #334155; border-color: #3b82f6; }
+    .scan-shot-card { background: #1e293b; border-radius: 8px; padding: 10px;
+      border: 1px solid #334155; overflow: hidden; }
+    .scan-shot-card img { width: 100%; border-radius: 6px; margin-top: 6px; display: block; }
+  </style>
+
+  <div class="card">
+    <h2>🌐 فحص IP + سكرين شوت</h2>
+    <p style="color:#94a3b8;font-size:13px;margin-bottom:14px">
+      يفتح كل عناوين النطاق على البورت المحدد ويعرض لقطة شاشة للصفحات التي تستجيب.
+    </p>
+
+    <div style="display:grid;grid-template-columns:2fr 1fr;gap:10px;margin-bottom:12px">
+      <div>
+        <label style="font-size:12px;color:#94a3b8;display:block;margin-bottom:4px">IP Range (CIDR)</label>
+        <input type="text" id="scanCidr" placeholder="192.168.1.0/24" oninput="updateEstimate()"
+               style="width:100%;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;font-size:14px">
+      </div>
+      <div>
+        <label style="font-size:12px;color:#94a3b8;display:block;margin-bottom:4px">Port</label>
+        <input type="text" id="scanPorts" value="80" placeholder="80" oninput="updateEstimate()"
+               style="width:100%;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;font-size:14px">
+      </div>
+    </div>
+
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
+      <button type="button" class="scan-preset" onclick="preset('192.168.1.0/24','80')">🏠 192.168.1.x/24</button>
+      <button type="button" class="scan-preset" onclick="preset('192.168.0.0/24','80')">🏠 192.168.0.x/24</button>
+      <button type="button" class="scan-preset" onclick="preset('10.0.0.0/24','80')">🏢 10.0.0.x/24</button>
+      <button type="button" class="scan-preset" onclick="preset('192.168.1.0/28','80')">🔍 /28 سريع</button>
+    </div>
+
+    <div id="scanEstimate" style="color:#fbbf24;font-size:12px;margin-bottom:10px;min-height:18px"></div>
+
+    <label style="display:block;color:#fbbf24;font-size:12px;margin-bottom:12px;cursor:pointer">
+      <input type="checkbox" id="scanAuth" style="margin-left:6px">
+      أُقرّ بأنني أملك هذه العناوين أو لديّ تفويض صريح بفحصها.
+    </label>
+
+    <button type="button" onclick="startScan()" id="scanBtn"
+            style="width:100%;padding:12px;border-radius:8px;border:none;background:linear-gradient(135deg,#3b82f6,#8b5cf6);color:#fff;font-size:15px;font-weight:600;cursor:pointer">
+      ▶️ بدء الفحص
+    </button>
+
+    <div id="scanResult" style="display:none;margin-top:14px;padding:10px;border-radius:8px;background:#0f172a"></div>
+    <div id="scanProgressWrap" style="display:none;margin-top:14px">
+      <div style="background:#0f172a;border-radius:8px;overflow:hidden;height:8px">
+        <div id="scanProgressFill" style="height:100%;background:linear-gradient(90deg,#3b82f6,#22c55e);width:0%;transition:width .4s ease"></div>
+      </div>
+      <div id="scanProgress" style="color:#94a3b8;font-size:13px;margin-top:8px"></div>
+    </div>
+    <div id="scanWarn" style="color:#fbbf24;font-size:12px;margin-top:8px"></div>
+    <div id="scanGrid" style="margin-top:16px;display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px"></div>
+  </div>
+
+  <script>
+  let scanPollTimer = null;
+  let scanLastCount = 0;
+
+  function preset(cidr, ports){
+    document.getElementById('scanCidr').value = cidr;
+    document.getElementById('scanPorts').value = ports;
+    updateEstimate();
+  }
+  function updateEstimate(){
+    const cidr = document.getElementById('scanCidr').value.trim();
+    const ports = document.getElementById('scanPorts').value.trim();
+    const el = document.getElementById('scanEstimate');
+    if(!cidr || !ports){ el.textContent = ''; return; }
+    try {
+      const pfx = parseInt(cidr.split('/')[1]);
+      if(isNaN(pfx)){ el.textContent = '⚠️ صيغة CIDR غير صحيحة'; return; }
+      const hosts = Math.max(0, Math.pow(2, 32 - pfx) - 2);
+      let pcount = 0;
+      ports.split(',').forEach(function(p){
+        p = p.trim(); if(!p) return;
+        if(p.indexOf('-') > -1){
+          const ab = p.split('-');
+          const a = Number(ab[0]), b = Number(ab[1]);
+          if(!isNaN(a) && !isNaN(b)) pcount += Math.abs(b - a) + 1;
+        } else if(!isNaN(Number(p))) pcount++;
+      });
+      const total = hosts * pcount;
+      if(total > 20000){
+        el.textContent = '⚠️ ' + total.toLocaleString() + ' فحص — يتجاوز الحد (20,000)';
+        el.style.color = '#ef4444';
+      } else {
+        el.textContent = '📊 ' + hosts.toLocaleString() + ' IP × ' + pcount + ' بورت = ' + total.toLocaleString() + ' فحص';
+        el.style.color = '#fbbf24';
+      }
+    } catch(e){ el.textContent = ''; }
+  }
+  async function startScan(){
+    const cidr = document.getElementById('scanCidr').value.trim();
+    const ports = document.getElementById('scanPorts').value.trim() || '80';
+    const auth = document.getElementById('scanAuth').checked;
+    const btn = document.getElementById('scanBtn');
+    const out = document.getElementById('scanResult');
+    const progWrap = document.getElementById('scanProgressWrap');
+    const progFill = document.getElementById('scanProgressFill');
+    const prog = document.getElementById('scanProgress');
+    const grid = document.getElementById('scanGrid');
+    const warnEl = document.getElementById('scanWarn');
+    if(!auth){ out.style.display='block'; out.innerHTML='<div style="color:#ef4444">❌ يجب تأكيد التفويض</div>'; return; }
+    if(!cidr){ out.style.display='block'; out.innerHTML='<div style="color:#ef4444">❌ أدخل CIDR</div>'; return; }
+    btn.disabled = true; btn.textContent = '⏳ جاري البدء...';
+    out.style.display = 'block'; out.innerHTML = '⏳ جاري تجهيز الفحص...';
+    progWrap.style.display = 'block'; progFill.style.width = '0%';
+    prog.textContent = ''; grid.innerHTML = ''; warnEl.textContent = '';
+    scanLastCount = 0;
+    if(scanPollTimer) clearInterval(scanPollTimer);
+    try {
+      const r = await fetch('/scan/start', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({cidr: cidr, ports: ports, authorized: auth})
+      });
+      const d = await r.json();
+      if(d.error){
+        out.innerHTML = '<div style="color:#ef4444">❌ ' + d.error + '</div>';
+        btn.disabled = false; btn.textContent = '▶️ بدء الفحص'; progWrap.style.display = 'none';
+        return;
+      }
+      out.innerHTML = '<div style="color:#22c55e">✅ بدأ الفحص — ' + d.total_checks.toLocaleString() + ' فحص</div>';
+      scanPollTimer = setInterval(function(){ pollScan(d.job_id); }, 2000);
+      pollScan(d.job_id);
+    } catch(e){
+      out.innerHTML = '<div style="color:#ef4444">❌ ' + e.message + '</div>';
+      btn.disabled = false; btn.textContent = '▶️ بدء الفحص'; progWrap.style.display = 'none';
+    }
+  }
+  async function pollScan(jobId){
+    try {
+      const r = await fetch('/scan/' + jobId + '?since=' + scanLastCount);
+      const d = await r.json();
+      if(d.error) return;
+      const prog = document.getElementById('scanProgress');
+      const progFill = document.getElementById('scanProgressFill');
+      const out = document.getElementById('scanResult');
+      const warnEl = document.getElementById('scanWarn');
+      const grid = document.getElementById('scanGrid');
+      const btn = document.getElementById('scanBtn');
+      if(d.warn) warnEl.textContent = '⚠️ ' + d.warn;
+      if(d.status === 'port-scan'){
+        const pct = d.total ? Math.round(d.done / d.total * 100) : 0;
+        prog.textContent = '🔍 فحص البورتات: ' + d.done.toLocaleString() + ' / ' + d.total.toLocaleString() + ' (' + pct + '%) — مفتوح: ' + d.open_count;
+        progFill.style.width = (pct * 0.4) + '%';
+      } else if(d.status === 'screenshots'){
+        const pct = d.total_shot ? Math.round(d.shot_done / d.total_shot * 100) : 0;
+        prog.textContent = '📸 سكرين شوت: ' + d.shot_done + ' / ' + d.total_shot + ' (' + pct + '%)';
+        progFill.style.width = (40 + pct * 0.6) + '%';
+      } else if(d.status === 'done'){
+        prog.textContent = '✅ اكتمل — ' + d.results_total + ' صورة';
+        progFill.style.width = '100%';
+        out.innerHTML = '<div style="color:#22c55e">✅ انتهى الفحص — ' + d.results_total + ' نتيجة</div>';
+        btn.disabled = false; btn.textContent = '▶️ بدء الفحص';
+        if(scanPollTimer){ clearInterval(scanPollTimer); scanPollTimer = null; }
+      } else if(d.status === 'error'){
+        prog.innerHTML = '<span style="color:#ef4444">❌ ' + d.error + '</span>';
+        btn.disabled = false; btn.textContent = '▶️ بدء الفحص';
+        if(scanPollTimer){ clearInterval(scanPollTimer); scanPollTimer = null; }
+      }
+      if(d.results && d.results.length){
+        scanLastCount += d.results.length;
+        const html = d.results.map(function(r){
+          const title = r.title ? escapeHtml(r.title) : '(بدون عنوان)';
+          const url = escapeHtml(r.url || (r.ip + ':' + r.port));
+          let imgHtml;
+          if(r.screenshot_b64){
+            imgHtml = '<img src="data:' + (r.screenshot_mime || 'image/jpeg') + ';base64,' + r.screenshot_b64 + '">';
+          } else {
+            imgHtml = '<div style="color:#ef4444;font-size:11px;padding:10px;background:#0f172a;border-radius:6px;margin-top:6px">' +
+                      escapeHtml(r.error || 'فشل التصوير') + '</div>';
+          }
+          return '<div class="scan-shot-card">' +
+                 '<div style="font-size:11px;color:#64748b;font-family:monospace">' + url + '</div>' +
+                 '<div style="font-size:13px;color:#e2e8f0;margin:4px 0;font-weight:500">' + title + '</div>' +
+                 imgHtml + '</div>';
+        }).join('');
+        grid.insertAdjacentHTML('beforeend', html);
+      }
+    } catch(e){ console.error('poll error', e); }
+  }
+  function escapeHtml(s){
+    return String(s).replace(/[&<>"']/g, function(c){
+      return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+    });
+  }
+  </script>
+
 </body>
 </html>
 """
@@ -948,6 +1140,214 @@ async def scan_status(job_id: str):
         "ip_count": job["ip_count"], "port_count": job["port_count"],
     }
 
+
+
+# ==============================================================
+#  IP Range -> Port 80 Screenshot Scanner
+# ==============================================================
+SCAN_JOBS = {}
+SCAN_MAX_CHECKS       = 20000
+SCAN_MAX_SCREENSHOTS  = 200
+SCAN_PORT_CONCURRENCY = 100
+SCAN_SHOT_CONCURRENCY = 3
+SCAN_PORT_TIMEOUT     = 2.0
+SCAN_PAGE_TIMEOUT     = 15000
+
+
+def _parse_ports(spec):
+    out = set()
+    for raw in (spec or "").split(","):
+        raw = raw.strip()
+        if not raw:
+            continue
+        if "-" in raw:
+            a, b = raw.split("-", 1)
+            a, b = int(a), int(b)
+            if a > b:
+                a, b = b, a
+            out.update(range(a, b + 1))
+        else:
+            out.add(int(raw))
+    return sorted(x for x in out if 1 <= x <= 65535)
+
+
+def _parse_cidr(spec):
+    net = ipaddress.ip_network((spec or "").strip(), strict=False)
+    if net.num_addresses <= 2:
+        return [str(net.network_address)]
+    return [str(ip) for ip in net.hosts()]
+
+
+async def _port_open(ip, port, timeout=SCAN_PORT_TIMEOUT):
+    try:
+        r, w = await asyncio.wait_for(
+            asyncio.open_connection(ip, port), timeout=timeout)
+        w.close()
+        try:
+            await w.wait_closed()
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+async def _scan_worker(job_id, ips, ports):
+    job = SCAN_JOBS.get(job_id)
+    if not job:
+        return
+    try:
+        job["status"] = "port-scan"
+        job["total"] = len(ips) * len(ports)
+        job["done"] = 0
+        sem = asyncio.Semaphore(SCAN_PORT_CONCURRENCY)
+        lock = asyncio.Lock()
+
+        async def check(ip, port):
+            async with sem:
+                try:
+                    if await _port_open(ip, port):
+                        async with lock:
+                            job["open"].append((ip, port))
+                finally:
+                    async with lock:
+                        job["done"] += 1
+
+        await asyncio.gather(*[check(ip, p) for ip in ips for p in ports])
+
+        if not job["open"]:
+            job["status"] = "done"
+            job["finished_at"] = time.time()
+            return
+
+        if len(job["open"]) > SCAN_MAX_SCREENSHOTS:
+            job["warn"] = (f"{len(job['open'])} هدف مفتوح — سيُصوَّر أول "
+                           f"{SCAN_MAX_SCREENSHOTS} فقط")
+            job["open"] = job["open"][:SCAN_MAX_SCREENSHOTS]
+
+        job["status"] = "screenshots"
+        job["total_shot"] = len(job["open"])
+        job["shot_done"] = 0
+
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+            )
+            try:
+                ctx = await browser.new_context(
+                    viewport={"width": 1280, "height": 720},
+                    ignore_https_errors=True,
+                )
+                sem2 = asyncio.Semaphore(SCAN_SHOT_CONCURRENCY)
+
+                async def shot(ip, port):
+                    async with sem2:
+                        res = {"ip": ip, "port": port, "url": None,
+                               "title": None, "screenshot_b64": None,
+                               "screenshot_mime": "image/jpeg", "error": None}
+                        for scheme in ("http", "https"):
+                            url = f"{scheme}://{ip}:{port}"
+                            page = None
+                            try:
+                                page = await ctx.new_page()
+                                await page.goto(url, wait_until="domcontentloaded",
+                                                timeout=SCAN_PAGE_TIMEOUT)
+                                res["title"] = await page.title()
+                                buf = await page.screenshot(
+                                    full_page=False, type="jpeg", quality=60)
+                                res["screenshot_b64"] = base64.b64encode(buf).decode()
+                                res["url"] = url
+                                break
+                            except Exception as e:
+                                res["error"] = str(e)[:200]
+                            finally:
+                                if page:
+                                    try:
+                                        await page.close()
+                                    except Exception:
+                                        pass
+                        async with lock:
+                            job["results"].append(res)
+                            job["shot_done"] += 1
+
+                await asyncio.gather(*[shot(ip, p) for ip, p in job["open"]])
+            finally:
+                await browser.close()
+
+        job["status"] = "done"
+        job["finished_at"] = time.time()
+    except Exception as e:
+        job["status"] = "error"
+        job["error"] = str(e)[:500]
+        job["finished_at"] = time.time()
+
+
+@app.post("/scan/start")
+async def scan_start(request: Request):
+    data = await request.json()
+    cidr       = (data.get("cidr") or "").strip()
+    ports_s    = (data.get("ports") or "").strip() or "80"
+    authorized = bool(data.get("authorized"))
+    if not authorized:
+        return {"error": "يجب تأكيد التفويض قبل البدء"}
+    if not cidr:
+        return {"error": "أدخل IP Range"}
+    try:
+        ips   = _parse_cidr(cidr)
+        ports = _parse_ports(ports_s)
+    except Exception as e:
+        return {"error": f"مدخلات غير صحيحة: {e}"}
+    if not ips:
+        return {"error": "لا توجد عناوين IP"}
+    if not ports:
+        return {"error": "لا توجد بورتات صالحة"}
+    total = len(ips) * len(ports)
+    if total > SCAN_MAX_CHECKS:
+        return {"error": (f"{total:,} فحص > الحد {SCAN_MAX_CHECKS:,} — "
+                          f"قسّم الرينج أو قلّل البورتات")}
+    if len(SCAN_JOBS) > 30:
+        done = sorted(
+            [(jid, j) for jid, j in SCAN_JOBS.items()
+             if j.get("status") in ("done", "error")],
+            key=lambda x: x[1].get("created_at", 0),
+        )
+        for jid, _ in done[: max(0, len(SCAN_JOBS) - 30)]:
+            SCAN_JOBS.pop(jid, None)
+    job_id = str(uuid.uuid4())
+    SCAN_JOBS[job_id] = {
+        "status": "starting", "done": 0, "total": 0, "open": [],
+        "results": [], "error": None, "warn": None,
+        "created_at": time.time(),
+        "ip_count": len(ips), "port_count": len(ports),
+        "total_shot": 0, "shot_done": 0,
+    }
+    asyncio.create_task(_scan_worker(job_id, ips, ports))
+    return {"job_id": job_id, "ip_count": len(ips),
+            "port_count": len(ports), "total_checks": total}
+
+
+@app.get("/scan/{job_id}")
+async def scan_status(job_id: str, since: int = 0):
+    job = SCAN_JOBS.get(job_id)
+    if not job:
+        return {"error": "not found"}
+    all_results = job["results"]
+    new_results = all_results[since:] if since < len(all_results) else []
+    return {
+        "status":        job["status"],
+        "done":          job["done"],
+        "total":         job["total"],
+        "open_count":    len(job["open"]),
+        "total_shot":    job["total_shot"],
+        "shot_done":     job["shot_done"],
+        "warn":          job.get("warn"),
+        "results":       new_results,
+        "results_total": len(all_results),
+        "error":         job["error"],
+        "ip_count":      job["ip_count"],
+        "port_count":    job["port_count"],
+    }
 
 
 if __name__ == "__main__":
