@@ -66,6 +66,9 @@ INDEX_HTML = """<!DOCTYPE html>
         <div><label>فاصل بين الأرقام (ث):</label><input type="number" id="delay" value="5" min="1" required></div>
       </div>
 
+      <label>البروكسي (اختياري - Residential/Mobile فقط):</label>
+      <input type="text" id="proxy_url" placeholder="http://user:pass@ip:port أو socks5://ip:port">
+      
       <label>رابط الموقع (BASE_URL):</label>
       <input type="text" id="base_url" placeholder="https://real-site.com" required>
 
@@ -78,7 +81,8 @@ INDEX_HTML = """<!DOCTYPE html>
     <h2>🕵️ مفتش الصفحات (لتحديد الـ selectors)</h2>
     <form action="/inspect" method="get" target="_blank">
       <label>افتح أي URL لفحص حقوله بصرياً:</label>
-      <input type="text" name="url" placeholder="https://real-site.com/en/registration">
+      <input type="text" name="url" placeholder="https://real-site.com/en/registration" style="width:50%">
+<input type="text" name="proxy" placeholder="Proxy (http://user:pass@ip:port)" style="width:30%">
       <button type="submit">🔍 فحص</button>
     </form>
   </div>
@@ -110,6 +114,7 @@ form.addEventListener('submit',async e=>{
   fd.append('cycles',document.getElementById('cycles').value);
   fd.append('delay',document.getElementById('delay').value);
   fd.append('base_url',document.getElementById('base_url').value);
+  fd.append('proxy_url',document.getElementById('proxy_url').value);
   try{
     const r=await fetch('/start',{method:'POST',body:fd});
     const data=await r.json();
@@ -169,7 +174,7 @@ async def health():
 
 
 @app.get("/inspect", response_class=HTMLResponse)
-async def inspect(url: str = ""):
+async def inspect(url: str = "", proxy: str = ""):
     if not url:
         return """<!DOCTYPE html><html dir="rtl"><head><meta charset="utf-8"><title>Inspector</title>
         <style>body{font-family:system-ui;background:#0f172a;color:#e2e8f0;padding:24px;max-width:1100px;margin:auto}
@@ -254,6 +259,7 @@ async def start(
     cycles: int = Form(...),
     delay: int = Form(...),
     base_url: str = Form(...),
+    proxy_url: str = Form(None),
 ):
     if not TWOCAPTCHA_API_KEY:
         raise HTTPException(400, "TWOCAPTCHA_API_KEY غير مضبوط")
@@ -281,10 +287,10 @@ async def start(
         "done": 0,
         "results": [],
         "started_at": datetime.utcnow().isoformat(),
-        "config": {"country_code": country_code, "cycles": cycles, "delay": delay,
+        "config": {"country_code": country_code, "cycles": cycles, "delay": delay, "proxy": proxy_url,
                    "base_url": base_url, "phones_count": len(phones)},
     }
-    asyncio.create_task(run_job(job_id, phones, country_code, cycles, delay, base_url))
+    asyncio.create_task(run_job(job_id, phones, country_code, cycles, delay, base_url, proxy_url))
     return {"job_id": job_id, "total": len(phones) * cycles}
 
 
@@ -329,7 +335,7 @@ async def download(job_id: str):
                              headers={"Content-Disposition": f'attachment; filename="results_{job_id}.csv"'})
 
 
-async def run_job(job_id, phones, country_code, cycles, delay, base_url):
+async def run_job(job_id, phones, country_code, cycles, delay, base_url, proxy_url=None):
     job = JOBS[job_id]
     job["status"] = "running"
     solver = CaptchaSolver(TWOCAPTCHA_API_KEY)
@@ -337,8 +343,11 @@ async def run_job(job_id, phones, country_code, cycles, delay, base_url):
 
     try:
         async with async_playwright() as p:
+            launch_args = {"headless": True}
+            if proxy_url:
+                launch_args["proxy"] = {"server": proxy_url}
             browser = await p.chromium.launch(
-                headless=True,
+                **launch_args,
                 args=["--disable-blink-features=AutomationControlled", "--no-sandbox",
                       "--disable-dev-shm-usage", "--disable-gpu", "--hide-scrollbars",
                       "--window-size=1920,1080"]
