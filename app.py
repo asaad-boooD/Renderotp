@@ -1,12 +1,14 @@
 import asyncio
+import base64
 import csv
 import io
 import os
+import tempfile
 import uuid
 from datetime import datetime
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse, FileResponse
 from playwright.async_api import async_playwright
 
 from stealth import get_fingerprint, STEALTH_JS
@@ -16,18 +18,19 @@ from captcha_solver import CaptchaSolver
 app = FastAPI(title="Renderotp Panel")
 
 TWOCAPTCHA_API_KEY = os.getenv("TWOCAPTCHA_API_KEY", "")
-JOBS = {}          # job_id -> state
-MAX_PHONES = 500   # حماية من الرفع الضخم
+JOBS = {}
+MAX_PHONES = 500
+SHOT_DIR = os.path.join(tempfile.gettempdir(), "renderotp_shots")
+os.makedirs(SHOT_DIR, exist_ok=True)
 
 
-# ============================ HTML ============================
 INDEX_HTML = """<!DOCTYPE html>
 <html dir="rtl" lang="ar">
 <head>
 <meta charset="utf-8">
 <title>Renderotp Panel</title>
 <style>
-  body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;padding:24px;max-width:960px;margin:auto}
+  body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;padding:24px;max-width:1100px;margin:auto}
   h1{color:#38bdf8}h2{color:#94a3b8;font-size:18px;margin-top:0}
   .card{background:#1e293b;border-radius:12px;padding:20px;margin-bottom:20px}
   label{display:block;margin-top:12px;color:#94a3b8;font-size:14px}
@@ -37,13 +40,15 @@ INDEX_HTML = """<!DOCTYPE html>
   button:hover{background:#0ea5e9}button:disabled{background:#475569;cursor:not-allowed}
   .row{display:flex;gap:12px}.row>div{flex:1}
   .status{padding:12px;background:#0f172a;border-radius:8px;margin-top:12px;font-family:monospace;font-size:13px}
-  table{width:100%;border-collapse:collapse;margin-top:12px;font-size:13px}
-  th,td{padding:8px;border-bottom:1px solid #334155;text-align:right}
+  table{width:100%;border-collapse:collapse;margin-top:12px;font-size:12px}
+  th,td{padding:6px;border-bottom:1px solid #334155;text-align:right;vertical-align:top}
   th{color:#38bdf8}
   .ok{color:#22c55e}.fail{color:#ef4444}.pend{color:#eab308}
   .progress{height:8px;background:#0f172a;border-radius:4px;overflow:hidden;margin-top:8px}
   .progress-bar{height:100%;background:#38bdf8;transition:width .3s}
   a{color:#38bdf8}
+  details summary{cursor:pointer;color:#38bdf8;font-size:11px}
+  .fields-list{font-size:11px;color:#94a3b8;background:#0f172a;padding:8px;border-radius:6px;margin-top:6px;max-height:180px;overflow:auto}
 </style>
 </head>
 <body>
@@ -52,30 +57,30 @@ INDEX_HTML = """<!DOCTYPE html>
   <div class="card">
     <h2>⚙️ بدء عملية جديدة</h2>
     <form id="form">
-      <label>ملف الأرقام (txt — رقم في كل سطر، بدون مقدمة الدولة):</label>
+      <label>ملف الأرقام (txt — رقم في كل سطر):</label>
       <input type="file" id="phones_file" accept=".txt" required>
 
       <div class="row">
-        <div>
-          <label>مقدمة الدولة:</label>
-          <input type="text" id="country_code" value="+970" required>
-        </div>
-        <div>
-          <label>عدد الدورات:</label>
-          <input type="number" id="cycles" value="1" min="1" required>
-        </div>
-        <div>
-          <label>فاصل بين الأرقام (ث):</label>
-          <input type="number" id="delay" value="5" min="1" required>
-        </div>
+        <div><label>مقدمة الدولة:</label><input type="text" id="country_code" value="+970" required></div>
+        <div><label>عدد الدورات:</label><input type="number" id="cycles" value="1" min="1" required></div>
+        <div><label>فاصل بين الأرقام (ث):</label><input type="number" id="delay" value="5" min="1" required></div>
       </div>
 
       <label>رابط الموقع (BASE_URL):</label>
-      <input type="text" id="base_url" placeholder="https://example.com" required>
+      <input type="text" id="base_url" placeholder="https://real-site.com" required>
 
       <button type="submit" id="startBtn">🚀 بدء</button>
     </form>
     <div class="status" id="status" style="display:none"></div>
+  </div>
+
+  <div class="card">
+    <h2>🕵️ مفتش الصفحات (لتحديد الـ selectors)</h2>
+    <form action="/inspect" method="get" target="_blank">
+      <label>افتح أي URL لفحص حقوله بصرياً:</label>
+      <input type="text" name="url" placeholder="https://real-site.com/en/registration">
+      <button type="submit">🔍 فحص</button>
+    </form>
   </div>
 
   <div class="card" id="resultsCard" style="display:none">
@@ -84,7 +89,7 @@ INDEX_HTML = """<!DOCTYPE html>
     <p id="progressText"></p>
     <a id="downloadLink" style="display:none">📥 تحميل CSV</a>
     <table id="resultsTable">
-      <thead><tr><th>#</th><th>الدورة</th><th>الرقم</th><th>الحالة</th><th>الملاحظة</th></tr></thead>
+      <thead><tr><th>#</th><th>دورة</th><th>رقم</th><th>حالة</th><th>سبب</th><th>تشخيص</th></tr></thead>
       <tbody></tbody>
     </table>
   </div>
@@ -113,9 +118,7 @@ form.addEventListener('submit',async e=>{
     statusEl.textContent=`✅ بدأت العملية (${data.total} محاولة)`;
     resultsCard.style.display='block';
     startPolling();
-  }catch(err){
-    statusEl.textContent='❌ '+err.message;btn.disabled=false;
-  }
+  }catch(err){statusEl.textContent='❌ '+err.message;btn.disabled=false;}
 });
 
 function startPolling(){if(pollTimer)clearInterval(pollTimer);pollTimer=setInterval(fetchStatus,2000);}
@@ -126,9 +129,7 @@ async function fetchStatus(){
     const r=await fetch('/status/'+currentJob);
     const data=await r.json();
     updateUI(data);
-    if(['completed','error','stopped'].includes(data.status)){
-      clearInterval(pollTimer);document.getElementById('startBtn').disabled=false;
-    }
+    if(['completed','error','stopped'].includes(data.status)){clearInterval(pollTimer);document.getElementById('startBtn').disabled=false;}
   }catch(e){console.error(e);}
 }
 
@@ -139,7 +140,14 @@ function updateUI(d){
   const tb=document.querySelector('#resultsTable tbody');tb.innerHTML='';
   d.results.slice().reverse().forEach((r,i)=>{
     const cls=r.status==='otp_pending'?'pend':r.status==='success'?'ok':'fail';
-    tb.innerHTML+=`<tr><td>${d.results.length-i}</td><td>${r.cycle||'-'}</td><td>${r.phone}</td><td class="${cls}">${r.status}</td><td>${r.reason||''}</td></tr>`;
+    let diag='';
+    if(r.has_screenshot){diag+=`<a href="/screenshot/${currentJob}/${r.phone}/${r.cycle}" target="_blank">📸 لقطة</a> `;}
+    if(r.fields && r.fields.length){
+      const fh=r.fields.map(f=>`<div>${f.tag} type=${f.type} name=${f.name||'-'} id=${f.id||'-'} ph="${f.placeholder||''}" txt="${f.text||''}"</div>`).join('');
+      diag+=`<details><summary>${r.fields.length} حقل</summary><div class="fields-list">${fh}</div></details>`;
+    }
+    if(r.page_title){diag+=`<div style="font-size:10px;color:#64748b">${r.page_title}</div>`;}
+    tb.innerHTML+=`<tr><td>${d.results.length-i}</td><td>${r.cycle||'-'}</td><td>${r.phone}</td><td class="${cls}">${r.status}</td><td>${r.reason||''}</td><td>${diag}</td></tr>`;
   });
   const dl=document.getElementById('downloadLink');
   if(d.results.length){dl.style.display='inline';dl.href='/download/'+currentJob;}
@@ -150,7 +158,6 @@ function updateUI(d){
 """
 
 
-# ============================ ROUTES ============================
 @app.get("/", response_class=HTMLResponse)
 async def index():
     return INDEX_HTML
@@ -159,6 +166,81 @@ async def index():
 @app.get("/health")
 async def health():
     return {"status": "ok", "has_api_key": bool(TWOCAPTCHA_API_KEY)}
+
+
+@app.get("/inspect", response_class=HTMLResponse)
+async def inspect(url: str = ""):
+    if not url:
+        return """<!DOCTYPE html><html dir="rtl"><head><meta charset="utf-8"><title>Inspector</title>
+        <style>body{font-family:system-ui;background:#0f172a;color:#e2e8f0;padding:24px;max-width:1100px;margin:auto}
+        input{padding:10px;width:70%;border-radius:8px;border:none;background:#0f172a;color:#e2e8f0;border:1px solid #334155}
+        button{padding:10px 20px;background:#38bdf8;color:#0f172a;font-weight:bold;border:none;border-radius:8px;cursor:pointer}
+        </style></head><body><h1>🕵️ مفتش الصفحات</h1>
+        <form method="get"><input name="url" placeholder="https://real-site.com/en/registration" required> <button>فحص</button></form>
+        </body></html>"""
+    if not url.startswith("http"):
+        raise HTTPException(400, "url must start with http")
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled", "--no-sandbox",
+                  "--disable-dev-shm-usage", "--disable-gpu", "--window-size=1920,1080"]
+        )
+        try:
+            fp = get_fingerprint()
+            ctx = await browser.new_context(user_agent=fp["user_agent"], viewport=fp["viewport"],
+                                            locale=fp["locale"], timezone_id=fp["timezone"])
+            await ctx.add_init_script(STEALTH_JS)
+            page = await ctx.new_page()
+            await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            await page.wait_for_timeout(3000)
+
+            info = await page.evaluate("""() => {
+                const visible = el => !!(el.offsetWidth || el.offsetHeight);
+                const inputs = [...document.querySelectorAll('input, button, select, textarea')]
+                    .filter(visible)
+                    .map(el => ({
+                        tag: el.tagName.toLowerCase(),
+                        type: el.type || '',
+                        name: el.name || '',
+                        id: el.id || '',
+                        placeholder: el.placeholder || '',
+                        text: (el.innerText || '').trim().slice(0, 80),
+                        aria: el.getAttribute('aria-label') || '',
+                    }));
+                const iframes = [...document.querySelectorAll('iframe')].map(f => f.src);
+                return {title: document.title, url: location.href, inputs, iframes};
+            }""")
+            shot = await page.screenshot(full_page=False)
+            info["screenshot_b64"] = base64.b64encode(shot).decode()
+
+            rows = "".join(
+                f"<tr><td>{i+1}</td><td>{f['tag']}</td><td>{f['type']}</td><td>{f['name']}</td>"
+                f"<td>{f['id']}</td><td>{f['placeholder']}</td><td>{f['text']}</td><td>{f['aria']}</td></tr>"
+                for i, f in enumerate(info["inputs"])
+            )
+            ifr = "".join(f"<li>{u}</li>" for u in info["iframes"])
+
+            return f"""<!DOCTYPE html><html dir="rtl"><head><meta charset="utf-8"><title>Inspect</title>
+            <style>body{{font-family:system-ui;background:#0f172a;color:#e2e8f0;padding:24px;max-width:1100px;margin:auto}}
+            h1,h2{{color:#38bdf8}} table{{width:100%;border-collapse:collapse;font-size:12px;margin:12px 0}}
+            th,td{{padding:6px;border-bottom:1px solid #334155;text-align:right}} th{{color:#38bdf8}}
+            code{{background:#1e293b;padding:2px 6px;border-radius:4px}}</style></head><body>
+            <h1>🕵️ نتيجة الفحص</h1>
+            <p><b>URL:</b> <code>{info['url']}</code></p>
+            <p><b>Title:</b> <code>{info['title']}</code></p>
+            <h2>📸 لقطة الشاشة</h2>
+            <img src="data:image/png;base64,{info['screenshot_b64']}" style="max-width:100%;border-radius:8px">
+            <h2>🔍 الحقول والأزرار المرئية ({len(info['inputs'])})</h2>
+            <table><thead><tr><th>#</th><th>tag</th><th>type</th><th>name</th><th>id</th><th>placeholder</th><th>text</th><th>aria-label</th></tr></thead>
+            <tbody>{rows}</tbody></table>
+            <h2>🖼️ iframes ({len(info['iframes'])})</h2>
+            <ul>{ifr or '<li>لا يوجد</li>'}</ul>
+            <p><a href="/">← رجوع للوحة</a></p>
+            </body></html>"""
+        finally:
+            await browser.close()
 
 
 @app.post("/start")
@@ -181,11 +263,10 @@ async def start(
         text = raw.decode("latin-1")
 
     phones = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
-    # حذف التكرار مع الحفاظ على الترتيب
     phones = list(dict.fromkeys(phones))
 
     if not phones:
-        raise HTTPException(400, "الملف فارغ أو لا يحتوي أرقاماً صالحة")
+        raise HTTPException(400, "الملف فارغ")
     if len(phones) > MAX_PHONES:
         raise HTTPException(400, f"الحد الأقصى {MAX_PHONES} رقم")
 
@@ -196,13 +277,8 @@ async def start(
         "done": 0,
         "results": [],
         "started_at": datetime.utcnow().isoformat(),
-        "config": {
-            "country_code": country_code,
-            "cycles": cycles,
-            "delay": delay,
-            "base_url": base_url,
-            "phones_count": len(phones),
-        },
+        "config": {"country_code": country_code, "cycles": cycles, "delay": delay,
+                   "base_url": base_url, "phones_count": len(phones)},
     }
     asyncio.create_task(run_job(job_id, phones, country_code, cycles, delay, base_url))
     return {"job_id": job_id, "total": len(phones) * cycles}
@@ -225,6 +301,14 @@ async def stop(job_id: str):
     return {"ok": True}
 
 
+@app.get("/screenshot/{job_id}/{phone}/{cycle}")
+async def screenshot(job_id: str, phone: str, cycle: int):
+    path = os.path.join(SHOT_DIR, job_id, f"{phone}_{cycle}.png")
+    if not os.path.exists(path):
+        raise HTTPException(404, "screenshot not found")
+    return FileResponse(path, media_type="image/png")
+
+
 @app.get("/download/{job_id}")
 async def download(job_id: str):
     job = JOBS.get(job_id)
@@ -234,17 +318,13 @@ async def download(job_id: str):
     w = csv.writer(buf)
     w.writerow(["#", "cycle", "phone", "status", "reason", "timestamp"])
     for i, r in enumerate(job["results"], 1):
-        w.writerow([i, r.get("cycle", ""), r.get("phone", ""),
-                    r.get("status", ""), r.get("reason", ""), r.get("timestamp", "")])
+        w.writerow([i, r.get("cycle", ""), r.get("phone", ""), r.get("status", ""),
+                    r.get("reason", ""), r.get("timestamp", "")])
     buf.seek(0)
-    return StreamingResponse(
-        iter([buf.getvalue()]),
-        media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="results_{job_id}.csv"'},
-    )
+    return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
+                             headers={"Content-Disposition": f'attachment; filename="results_{job_id}.csv"'})
 
 
-# ============================ JOB RUNNER ============================
 async def run_job(job_id, phones, country_code, cycles, delay, base_url):
     job = JOBS[job_id]
     job["status"] = "running"
@@ -255,24 +335,19 @@ async def run_job(job_id, phones, country_code, cycles, delay, base_url):
         async with async_playwright() as p:
             browser = await p.chromium.launch(
                 headless=True,
-                args=[
-                    "--disable-blink-features=AutomationControlled",
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-gpu",
-                    "--hide-scrollbars",
-                    "--window-size=1920,1080",
-                ]
+                args=["--disable-blink-features=AutomationControlled", "--no-sandbox",
+                      "--disable-dev-shm-usage", "--disable-gpu", "--hide-scrollbars",
+                      "--window-size=1920,1080"]
             )
             try:
                 for cycle in range(1, cycles + 1):
                     for phone in phones:
                         if job["status"] == "stopped":
                             return
-                        result = await run_one(browser, solver, phone, country_code, reg_url, cycle)
+                        result = await run_one(browser, solver, phone, country_code, reg_url, cycle, job_id)
                         job["results"].append(result)
                         job["done"] += 1
-                        print(f"[+] {phone} cycle={cycle} -> {result['status']}")
+                        print(f"[+] {phone} cycle={cycle} -> {result['status']} ({result.get('reason','')})")
                         await asyncio.sleep(delay)
             finally:
                 await browser.close()
@@ -283,37 +358,48 @@ async def run_job(job_id, phones, country_code, cycles, delay, base_url):
         print(f"[!] job error: {e}")
 
 
-async def run_one(browser, solver, phone, country_code, reg_url, cycle):
+async def run_one(browser, solver, phone, country_code, reg_url, cycle, job_id):
     fingerprint = get_fingerprint()
     full_phone = f"{country_code}{phone}"
-    result = {
-        "phone": phone,
-        "cycle": cycle,
-        "status": "failed",
-        "reason": "",
-        "timestamp": datetime.utcnow().isoformat(),
-    }
+    result = {"phone": phone, "cycle": cycle, "status": "failed", "reason": "",
+              "timestamp": datetime.utcnow().isoformat()}
 
     context = await browser.new_context(
-        user_agent=fingerprint["user_agent"],
-        viewport=fingerprint["viewport"],
-        locale=fingerprint["locale"],
-        timezone_id=fingerprint["timezone"],
+        user_agent=fingerprint["user_agent"], viewport=fingerprint["viewport"],
+        locale=fingerprint["locale"], timezone_id=fingerprint["timezone"],
     )
+    page = None
     try:
         await context.add_init_script(STEALTH_JS)
         page = await context.new_page()
         await page.goto(reg_url, wait_until="domcontentloaded", timeout=45000)
         await page.wait_for_timeout(2500)
 
+        result["page_url"] = page.url
+        try:
+            result["page_title"] = await page.title()
+        except Exception:
+            result["page_title"] = ""
+
+        try:
+            result["fields"] = await page.evaluate("""() => {
+                const v = el => !!(el.offsetWidth || el.offsetHeight);
+                return [...document.querySelectorAll('input, button, select, textarea')]
+                    .filter(v).slice(0, 40)
+                    .map(el => ({tag: el.tagName.toLowerCase(), type: el.type || '',
+                                 name: el.name || '', id: el.id || '',
+                                 placeholder: el.placeholder || '',
+                                 text: (el.innerText || '').trim().slice(0, 50)}));
+            }""")
+        except Exception:
+            result["fields"] = []
+
         await _select_sms(page)
         await _fill_phone(page, full_phone, country_code)
         await _solve_captcha(page, solver)
 
-        for sel in ['button[type="submit"]',
-                    'button:has-text("Register")',
-                    'button:has-text("Continue")',
-                    'button:has-text("Next")']:
+        for sel in ['button[type="submit"]', 'button:has-text("Register")',
+                    'button:has-text("Continue")', 'button:has-text("Next")']:
             btn = await page.query_selector(sel)
             if btn and await btn.is_visible() and await btn.is_enabled():
                 await btn.click()
@@ -321,9 +407,8 @@ async def run_one(browser, solver, phone, country_code, reg_url, cycle):
 
         try:
             await page.wait_for_selector(
-                'input[placeholder*="code" i], input[name*="code"], input[type="number"]',
-                timeout=25000
-            )
+                'input[placeholder*="code" i], input[name*="code" i], input[name*="otp" i], input[name*="sms" i], input[type="number"], input[inputmode="numeric"]',
+                timeout=25000)
             result["status"] = "otp_pending"
             result["reason"] = "OTP field appeared"
         except Exception:
@@ -334,6 +419,14 @@ async def run_one(browser, solver, phone, country_code, reg_url, cycle):
         result["status"] = "failed"
         result["reason"] = str(e)[:200]
     finally:
+        if page and result["status"] == "failed":
+            try:
+                shot_path = os.path.join(SHOT_DIR, job_id, f"{phone}_{cycle}.png")
+                os.makedirs(os.path.dirname(shot_path), exist_ok=True)
+                await page.screenshot(path=shot_path, full_page=False)
+                result["has_screenshot"] = True
+            except Exception as e:
+                result["screenshot_error"] = str(e)[:80]
         try:
             await context.close()
         except Exception:
@@ -342,66 +435,69 @@ async def run_one(browser, solver, phone, country_code, reg_url, cycle):
 
 
 async def _select_sms(page):
-    for sel in ['button:has-text("Phone")', 'button:has-text("SMS")',
-                'button:has-text("Mobile")', '[data-test*="phone"]',
-                'label:has-text("Phone")']:
+    # Melbet غالباً يعرض خيارات (One-click / Phone / Email) في تبويبات علوية
+    for sel in [
+        'button:has-text("Phone")', 'button:has-text("By phone")',
+        'div[role="tab"]:has-text("Phone")', 'label:has-text("Phone")',
+        '[data-testid*="phone"]', '.registration-tab:has-text("Phone")',
+        'button:has-text("SMS")', 'button:has-text("Mobile")'
+    ]:
         try:
-            el = await page.wait_for_selector(sel, timeout=3000)
+            el = await page.wait_for_selector(sel, timeout=2000)
             if el and await el.is_visible():
-                await el.click()
-                await page.wait_for_timeout(600)
-                return
-        except Exception:
-            continue
-
+                await el.click(); await page.wait_for_timeout(500); return
+        except Exception: continue
 
 async def _fill_phone(page, full_phone, country_code):
-    for sel in ['input[name*="code"]', 'input[placeholder*="+"]',
-                'select[name*="country"]', 'input[class*="prefix"]']:
+    # 1) ملء حقل كود الدولة إن وُجد منفصلاً (select أو input)
+    for sel in ['select[name*="country" i]', 'select[name*="phone_code"]',
+                'input[name*="code" i]', 'input[placeholder*="+"]',
+                'input[name*="prefix"]']:
         el = await page.query_selector(sel)
         if el and await el.is_visible():
             tag = await el.evaluate("el => el.tagName.toLowerCase()")
             if tag == "select":
-                try:
-                    await el.select_option(value=country_code.replace("+", ""))
-                except Exception:
-                    pass
+                try: await el.select_option(value=country_code.replace("+", ""))
+                except Exception: pass
             else:
                 await el.fill(country_code)
             break
-    for sel in ['input[type="tel"]', 'input[name*="phone"]',
-                'input[placeholder*="phone" i]', 'input[autocomplete="tel"]']:
+    # 2) ملء رقم الهاتف
+    for sel in ['input[type="tel"]', 'input[name*="phone" i]',
+                'input[autocomplete="tel"]', 'input[placeholder*="phone" i]',
+                'input[data-testid*="phone"]']:
         el = await page.query_selector(sel)
         if el and await el.is_visible():
-            await el.fill(full_phone)
+            cur = await el.input_value()
+            await el.fill(full_phone if (not cur or len(cur) < 5) else full_phone.lstrip('+'))
             return
-
+    print("[!] تعذر إيجاد حقل الهاتف")
 
 async def _solve_captcha(page, solver):
     page_url = page.url
-    recaptcha = await page.query_selector('iframe[src*="recaptcha"], .g-recaptcha, [data-sitekey]')
-    if recaptcha:
+    rc = await page.query_selector('iframe[src*="recaptcha"], .g-recaptcha, [data-sitekey]')
+    if rc:
         site_key = await page.evaluate("""() => {
             const el = document.querySelector('[data-sitekey]');
             return el ? el.getAttribute('data-sitekey') : null;
         }""")
         if not site_key:
             site_key = await page.evaluate("""() => {
-                const iframe = document.querySelector('iframe[src*="recaptcha"]');
-                if (!iframe) return null;
-                const m = iframe.src.match(/[?&]k=([^&]+)/);
+                const f = document.querySelector('iframe[src*="recaptcha"]');
+                if (!f) return null;
+                const m = f.src.match(/[?&]k=([^&]+)/);
                 return m ? m[1] : null;
             }""")
         if site_key:
             token = await solver.solve_recaptcha_v2(site_key, page_url)
-            await page.evaluate("""(token) => {
+            await page.evaluate("""(t) => {
                 document.querySelectorAll('[name="g-recaptcha-response"]').forEach(el => {
-                    el.value = token; el.innerHTML = token;
+                    el.value = t; el.innerHTML = t;
                 });
                 if (typeof ___grecaptcha_cfg !== 'undefined') {
                     Object.keys(___grecaptcha_cfg.clients).forEach(k => {
                         const c = ___grecaptcha_cfg.clients[k];
-                        if (c && c.callback) c.callback(token);
+                        if (c && c.callback) c.callback(t);
                     });
                 }
             }""", token)
