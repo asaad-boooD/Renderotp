@@ -10,7 +10,7 @@ from datetime import datetime
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
-from fastapi.responses import HTMLResponse, StreamingResponse, FileResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from playwright.async_api import async_playwright
 
 from stealth import get_fingerprint, STEALTH_JS
@@ -24,7 +24,7 @@ MAX_PHONES = 500
 SHOT_DIR = os.path.join(tempfile.gettempdir(), "renderotp_shots")
 os.makedirs(SHOT_DIR, exist_ok=True)
 
-# ========== MOXA PERSISTENCE (حفظ دائم) ==========
+# ========== MOXA PERSISTENCE ==========
 MOXA_STORE = os.path.join(tempfile.gettempdir(), "moxa_jobs.json")
 
 def _load_moxa_jobs():
@@ -45,7 +45,6 @@ def _save_moxa_jobs():
 
 MOXA_JOBS = _load_moxa_jobs()
 
-
 INDEX_HTML = """<!DOCTYPE html>
 <html dir="rtl" lang="ar">
 <head>
@@ -57,26 +56,21 @@ INDEX_HTML = """<!DOCTYPE html>
   :root {
     --bg: #0b0f19; --card-bg: rgba(17, 24, 39, 0.7); --border: rgba(255, 255, 255, 0.08);
     --text: #f3f4f6; --text-muted: #9ca3af; --accent-blue: #0ea5e9;
-    --accent-purple: #8b5cf6; --accent-green: #10b981; --danger: #ef4444;
+    --accent-purple: #8b5cf6; --accent-green: #10b981;
   }
   * { box-sizing: border-box; }
-  body {
-    font-family: 'Cairo', sans-serif; background-color: var(--bg);
-    background-image: radial-gradient(circle at 15% 50%, rgba(14, 165, 233, 0.08), transparent 25%), radial-gradient(circle at 85% 30%, rgba(139, 92, 246, 0.08), transparent 25%);
-    color: var(--text); margin: 0; padding: 20px; display: flex; justify-content: center; min-height: 100vh;
-  }
+  body { font-family: 'Cairo', sans-serif; background-color: var(--bg); background-image: radial-gradient(circle at 15% 50%, rgba(14, 165, 233, 0.08), transparent 25%), radial-gradient(circle at 85% 30%, rgba(139, 92, 246, 0.08), transparent 25%); color: var(--text); margin: 0; padding: 20px; display: flex; justify-content: center; min-height: 100vh; }
   .container { width: 100%; max-width: 1000px; }
-  .header { text-align: center; margin-bottom: 30px; animation: fadeIn 0.5s ease; }
+  .header { text-align: center; margin-bottom: 30px; }
   .header h1 { font-size: 28px; margin: 0; background: linear-gradient(to right, var(--accent-blue), var(--accent-purple)); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
   .header p { color: var(--text-muted); font-size: 14px; margin-top: 5px; }
   .tabs { display: flex; gap: 10px; margin-bottom: 20px; overflow-x: auto; padding-bottom: 5px; }
   .tab-btn { background: var(--card-bg); border: 1px solid var(--border); color: var(--text-muted); padding: 12px 24px; border-radius: 12px; cursor: pointer; font-family: inherit; font-weight: 600; font-size: 15px; transition: all 0.3s ease; white-space: nowrap; flex: 1; }
-  .tab-btn:hover { background: rgba(255,255,255,0.05); color: var(--text); }
   .tab-btn.active { background: rgba(14, 165, 233, 0.15); border-color: var(--accent-blue); color: var(--accent-blue); box-shadow: 0 0 15px rgba(14, 165, 233, 0.2); }
   .tab-btn.moxa.active { background: rgba(139, 92, 246, 0.15); border-color: var(--accent-purple); color: var(--accent-purple); box-shadow: 0 0 15px rgba(139, 92, 246, 0.2); }
-  .card { background: var(--card-bg); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); border: 1px solid var(--border); border-radius: 16px; padding: 24px; margin-bottom: 20px; box-shadow: 0 8px 32px rgba(0,0,0,0.3); display: none; animation: slideUp 0.4s ease; }
+  .card { background: var(--card-bg); backdrop-filter: blur(12px); border: 1px solid var(--border); border-radius: 16px; padding: 24px; margin-bottom: 20px; box-shadow: 0 8px 32px rgba(0,0,0,0.3); display: none; animation: slideUp 0.4s ease; }
   .card.active { display: block; }
-  h2 { font-size: 18px; margin-top: 0; margin-bottom: 20px; color: var(--text); display: flex; align-items: center; gap: 8px; }
+  h2 { font-size: 18px; margin-top: 0; margin-bottom: 20px; color: var(--text); }
   label { display: block; margin-bottom: 8px; color: var(--text-muted); font-size: 13px; font-weight: 600; }
   input, button { font-family: inherit; }
   input[type="text"], input[type="number"], input[type="password"], input[type="file"] { width: 100%; padding: 12px; margin-bottom: 16px; background: rgba(0,0,0,0.3); border: 1px solid var(--border); border-radius: 10px; color: var(--text); font-size: 14px; transition: border-color 0.3s ease; }
@@ -85,13 +79,10 @@ INDEX_HTML = """<!DOCTYPE html>
   .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 15px; }
   .btn { width: 100%; padding: 14px; border: none; border-radius: 10px; font-weight: 700; font-size: 16px; cursor: pointer; transition: transform 0.2s ease, box-shadow 0.2s ease; display: flex; justify-content: center; align-items: center; gap: 8px; }
   .btn:active { transform: scale(0.98); }
-  .btn:disabled { opacity: 0.6; cursor: not-allowed; transform: none; }
+  .btn:disabled { opacity: 0.6; cursor: not-allowed; }
   .btn-blue { background: linear-gradient(135deg, #0ea5e9, #2563eb); color: white; }
-  .btn-blue:hover { box-shadow: 0 0 20px rgba(14, 165, 233, 0.4); }
   .btn-purple { background: linear-gradient(135deg, #8b5cf6, #6d28d9); color: white; }
-  .btn-purple:hover { box-shadow: 0 0 20px rgba(139, 92, 246, 0.4); }
   .btn-green { background: linear-gradient(135deg, #10b981, #059669); color: white; }
-  .btn-green:hover { box-shadow: 0 0 20px rgba(16, 185, 129, 0.4); }
   .status-box { padding: 15px; background: rgba(0,0,0,0.4); border-radius: 10px; margin-top: 15px; font-size: 14px; display: none; border-right: 4px solid var(--accent-blue); }
   .progress-wrap { height: 6px; background: rgba(255,255,255,0.1); border-radius: 3px; margin: 15px 0; overflow: hidden; }
   .progress-bar { height: 100%; width: 0%; background: var(--accent-blue); transition: width 0.3s ease; }
@@ -100,14 +91,11 @@ INDEX_HTML = """<!DOCTYPE html>
   table { width: 100%; border-collapse: collapse; text-align: right; font-size: 13px; }
   th { background: rgba(0,0,0,0.4); padding: 12px; color: var(--text-muted); position: sticky; top: 0; }
   td { padding: 12px; border-bottom: 1px solid var(--border); }
-  tr:last-child td { border-bottom: none; }
   .badge { padding: 4px 10px; border-radius: 20px; font-size: 11px; font-weight: 700; }
   .badge-success { background: rgba(16, 185, 129, 0.2); color: #34d399; }
   .badge-fail { background: rgba(239, 68, 68, 0.2); color: #f87171; }
   .badge-pending { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
-  .download-link { display: none; margin-top: 15px; text-align: center; text-decoration: none; color: white; padding: 10px; background: rgba(16, 185, 129, 0.2); border: 1px solid var(--accent-green); border-radius: 8px; font-size: 14px; font-weight: 600; transition: all 0.3s; }
-  .download-link:hover { background: rgba(16, 185, 129, 0.3); }
-  @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+  .download-link { display: none; margin-top: 15px; text-align: center; text-decoration: none; color: white; padding: 10px; background: rgba(16, 185, 129, 0.2); border: 1px solid var(--accent-green); border-radius: 8px; font-size: 14px; font-weight: 600; }
   @keyframes slideUp { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
 </style>
 </head>
@@ -124,6 +112,7 @@ INDEX_HTML = """<!DOCTYPE html>
       <button class="tab-btn" onclick="switchTab('tab-inspector', this)">🕵️ المفتش</button>
     </div>
 
+    <!-- CASINO TAB -->
     <div id="tab-casino" class="card active">
       <h2>⚙️ إعدادات التسجيل</h2>
       <form id="form">
@@ -153,6 +142,7 @@ INDEX_HTML = """<!DOCTYPE html>
       </div>
     </div>
 
+    <!-- MOXA TAB -->
     <div id="tab-moxa" class="card">
       <h2>🔐 تسجيل أجهزة Moxa OnCell</h2>
       <form id="moxaForm">
@@ -165,14 +155,17 @@ INDEX_HTML = """<!DOCTYPE html>
         <button type="submit" id="moxaBtn" class="btn btn-purple">🔓 بدء الدخول الآلي</button>
       </form>
       <div class="status-box" id="moxaStatus"></div>
+      
       <div id="moxaResultsContainer" style="display:none">
         <div class="progress-wrap"><div class="progress-bar purple" id="moxaProgressBar"></div></div>
         <p id="moxaProgressText" style="font-size:13px; color:var(--text-muted)"></p>
+        
         <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
           <span class="badge badge-success" id="moxaSuccessBadge">✅ نجح: 0</span>
           <span class="badge badge-fail" id="moxaFailBadge">❌ فشل: 0</span>
           <span class="badge" style="background:rgba(255,255,255,0.1); color:var(--text-muted)" id="moxaTotalBadge">📊 الإجمالي: 0</span>
         </div>
+        
         <a id="moxaDownloadLink" class="download-link" href="#">📥 تحميل النتائج الناجحة (CSV)</a>
         <div class="table-container">
           <table id="moxaResultsTable">
@@ -181,6 +174,7 @@ INDEX_HTML = """<!DOCTYPE html>
           </table>
         </div>
       </div>
+      
       <div id="moxaHistory" style="display:none; margin-top:20px;">
         <h3 style="color:var(--text-muted); font-size:13px; margin-bottom:8px;">📜 سجل العمليات السابقة</h3>
         <div class="table-container" style="max-height:220px;">
@@ -192,6 +186,7 @@ INDEX_HTML = """<!DOCTYPE html>
       </div>
     </div>
 
+    <!-- INSPECTOR TAB -->
     <div id="tab-inspector" class="card">
       <h2>🕵️ مفتش الصفحات</h2>
       <form action="/inspect" method="get" target="_blank">
@@ -213,6 +208,7 @@ function switchTab(tabId, btn) {
   document.getElementById(tabId).classList.add('active');
 }
 
+// ========== CASINO LOGIC ==========
 const form=document.getElementById('form'), statusEl=document.getElementById('status'), resultsContainer=document.getElementById('resultsContainer');
 let currentJob=null, pollTimer=null;
 form.addEventListener('submit',async e=>{
@@ -249,8 +245,10 @@ async function fetchStatus(){
   }catch(e){console.error(e);}
 }
 
+// ========== MOXA LOGIC ==========
 const moxaForm=document.getElementById('moxaForm'), moxaStatus=document.getElementById('moxaStatus'), moxaResultsContainer=document.getElementById('moxaResultsContainer');
 let currentMoxaJob=null, moxaPollTimer=null;
+
 moxaForm.addEventListener('submit',async e=>{
   e.preventDefault(); const btn=document.getElementById('moxaBtn');btn.disabled=true;
   moxaStatus.style.display='block';moxaStatus.textContent='📤 جاري رفع الملف...';
@@ -266,33 +264,48 @@ moxaForm.addEventListener('submit',async e=>{
     moxaResultsContainer.style.display='block'; startMoxaPolling();
   }catch(err){moxaStatus.textContent='❌ '+err.message;btn.disabled=false;}
 });
+
 function startMoxaPolling(){if(moxaPollTimer)clearInterval(moxaPollTimer);moxaPollTimer=setInterval(fetchMoxaStatus,2000);}
+
 async function fetchMoxaStatus(){
   if(!currentMoxaJob)return;
   try{
     const r=await fetch('/status-moxa/'+currentMoxaJob); const data=await r.json();
+    if(data.detail){clearInterval(moxaPollTimer);return;}
+    
     const pct=data.total?Math.round(data.done/data.total*100):0;
     document.getElementById('moxaProgressBar').style.width=pct+'%';
     document.getElementById('moxaProgressText').textContent=`${data.done} / ${data.total} (${pct}%) — ${data.status}`;
     const tb=document.querySelector('#moxaResultsTable tbody');tb.innerHTML='';
     let successCount = 0;
+    
     data.results.slice().reverse().forEach((res,i)=>{
       if(res.status==='success') successCount++;
       let badge = res.status==='success'?'<span class="badge badge-success">نجح</span>':'<span class="badge badge-fail">فشل</span>';
       tb.innerHTML+=`<tr><td>${data.results.length-i}</td><td dir="ltr" style="text-align:left">${res.target}</td><td>${badge}</td><td dir="ltr" style="text-align:left;font-size:11px">${res.reason||''}</td></tr>`;
     });
-    // تحديث العدادات
+    
     const sc = data.success_count || successCount || 0;
     const fc = (data.done || 0) - sc;
     document.getElementById('moxaSuccessBadge').textContent = '✅ نجح: ' + sc;
     document.getElementById('moxaFailBadge').textContent = '❌ فشل: ' + fc;
     document.getElementById('moxaTotalBadge').textContent = '📊 الإجمالي: ' + (data.total || 0);
-    if(sc > 0){ const dl = document.getElementById('moxaDownloadLink'); dl.style.display='block'; dl.href='/download-moxa/'+currentMoxaJob; }
-    if(['completed','error','stopped'].includes(data.status)){clearInterval(moxaPollTimer);moxaPollTimer=null;document.getElementById('moxaBtn').disabled=false;loadMoxaHistory();}
+    
+    if(sc > 0){ 
+      const dl = document.getElementById('moxaDownloadLink'); 
+      dl.style.display='block'; dl.href='/download-moxa/'+currentMoxaJob; 
+    }
+    
+    if(['completed','error','stopped'].includes(data.status)){
+      clearInterval(moxaPollTimer);
+      moxaPollTimer=null;
+      document.getElementById('moxaBtn').disabled=false;
+      loadMoxaHistory();
+    }
   }catch(e){console.error(e);}
 }
 
-// ========== سجل العمليات + استئناف ==========
+// ========== HISTORY & RESUME ==========
 async function loadMoxaHistory(){
   try{
     const r = await fetch('/moxa-jobs');
@@ -301,11 +314,12 @@ async function loadMoxaHistory(){
     const tb = document.querySelector('#moxaHistoryTable tbody');
     if(!data.jobs || !data.jobs.length){el.style.display='none';return;}
     el.style.display='block'; tb.innerHTML='';
+    
     data.jobs.slice(0,15).forEach(j=>{
       const d = new Date(j.created_at || Date.now());
       const dt = d.toLocaleString('ar-EG');
-      const btn = '<button onclick="viewMoxaJob(\'' + j.job_id + '\')" style="padding:4px 12px; font-size:11px; background:rgba(139,92,246,0.2); border:1px solid var(--accent-purple); color:var(--accent-purple); border-radius:6px; cursor:pointer;">عرض</button>';
-      tb.innerHTML += '<tr><td style="font-size:11px">' + dt + '</td><td>' + j.status + '</td><td>' + j.success_count + '/' + j.total + '</td><td>' + j.done + '/' + j.total + '</td><td>' + btn + '</td></tr>';
+      const btn = `<button onclick="viewMoxaJob('${j.job_id}')" style="padding:4px 12px; font-size:11px; background:rgba(139,92,246,0.2); border:1px solid var(--accent-purple); color:var(--accent-purple); border-radius:6px; cursor:pointer;">عرض</button>`;
+      tb.innerHTML += `<tr><td style="font-size:11px">${dt}</td><td>${j.status}</td><td>${j.success_count}/${j.total}</td><td>${j.done}/${j.total}</td><td>${btn}</td></tr>`;
     });
   }catch(e){console.error(e);}
 }
@@ -362,13 +376,9 @@ async def moxa_jobs_list():
     items = []
     for jid, j in MOXA_JOBS.items():
         items.append({
-            "job_id": jid,
-            "status": j.get("status", ""),
-            "total": j.get("total", 0),
-            "done": j.get("done", 0),
-            "success_count": j.get("success_count", 0),
-            "created_at": j.get("created_at", ""),
-            "user": j.get("user", ""),
+            "job_id": jid, "status": j.get("status", ""), "total": j.get("total", 0),
+            "done": j.get("done", 0), "success_count": j.get("success_count", 0),
+            "created_at": j.get("created_at", ""), "user": j.get("user", ""),
         })
     items.sort(key=lambda x: x.get("created_at", ""), reverse=True)
     return {"jobs": items}
@@ -383,9 +393,7 @@ async def start_moxa(file: UploadFile = File(...), user: str = Form(...), passwo
     job_id = str(uuid.uuid4())[:8]
     MOXA_JOBS[job_id] = {
         "status": "running", "total": len(targets), "done": 0, "results": [],
-        "success_count": 0,
-        "created_at": datetime.utcnow().isoformat(),
-        "user": user,
+        "success_count": 0, "created_at": datetime.utcnow().isoformat(), "user": user,
     }
     _save_moxa_jobs()
     asyncio.create_task(run_moxa_job(job_id, targets, user, password))
@@ -447,21 +455,18 @@ def _parse_proxy(proxy_str):
     p = urlparse(proxy_str)
     server = f"{p.scheme}://{p.hostname}:{p.port}" if p.port else f"{p.scheme}://{p.hostname}"
     d = {"server": server}
-    if p.username and p.password:
-        d["username"], d["password"] = p.username, p.password
+    if p.username and p.password: d["username"], d["password"] = p.username, p.password
     return d
 
 @app.get("/inspect", response_class=HTMLResponse)
 async def inspect(url: str = "", proxy: str = ""):
     url = url.strip()
     if not url.startswith(("http://", "https://")): url = "https://" + url if not url.startswith("//") else "https:" + url
-    
     try:
         async with async_playwright() as p:
             launch_args = {"headless": True, "args": ["--disable-blink-features=AutomationControlled", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]}
             ps = _parse_proxy(proxy)
             if ps: launch_args["proxy"] = ps
-            
             browser = await p.chromium.launch(**launch_args)
             try:
                 fp = get_fingerprint()
@@ -502,7 +507,6 @@ async def run_job(job_id, phones, country_code, cycles, delay, base_url, proxy_u
     job = JOBS[job_id]; job["status"] = "running"
     solver = CaptchaSolver(TWOCAPTCHA_API_KEY)
     reg_url = f"{base_url.rstrip('/')}/en/registration?type=fast&bonus=CASINO&currency=ILS"
-    
     try:
         async with async_playwright() as p:
             args = {"headless": True, "args": ["--no-sandbox", "--disable-dev-shm-usage"]}
