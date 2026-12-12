@@ -20,10 +20,30 @@ app = FastAPI(title="Renderotp Panel")
 
 TWOCAPTCHA_API_KEY = os.getenv("TWOCAPTCHA_API_KEY", "")
 JOBS = {}
-MOXA_JOBS = {}
 MAX_PHONES = 500
 SHOT_DIR = os.path.join(tempfile.gettempdir(), "renderotp_shots")
 os.makedirs(SHOT_DIR, exist_ok=True)
+
+# ========== MOXA PERSISTENCE (حفظ دائم) ==========
+MOXA_STORE = os.path.join(tempfile.gettempdir(), "moxa_jobs.json")
+
+def _load_moxa_jobs():
+    try:
+        if os.path.exists(MOXA_STORE):
+            with open(MOXA_STORE, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception as e:
+        print(f"[!] moxa load error: {e}")
+    return {}
+
+def _save_moxa_jobs():
+    try:
+        with open(MOXA_STORE, "w", encoding="utf-8") as f:
+            json.dump(MOXA_JOBS, f, ensure_ascii=False)
+    except Exception as e:
+        print(f"[!] moxa save error: {e}")
+
+MOXA_JOBS = _load_moxa_jobs()
 
 
 INDEX_HTML = """<!DOCTYPE html>
@@ -148,10 +168,24 @@ INDEX_HTML = """<!DOCTYPE html>
       <div id="moxaResultsContainer" style="display:none">
         <div class="progress-wrap"><div class="progress-bar purple" id="moxaProgressBar"></div></div>
         <p id="moxaProgressText" style="font-size:13px; color:var(--text-muted)"></p>
+        <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+          <span class="badge badge-success" id="moxaSuccessBadge">✅ نجح: 0</span>
+          <span class="badge badge-fail" id="moxaFailBadge">❌ فشل: 0</span>
+          <span class="badge" style="background:rgba(255,255,255,0.1); color:var(--text-muted)" id="moxaTotalBadge">📊 الإجمالي: 0</span>
+        </div>
         <a id="moxaDownloadLink" class="download-link" href="#">📥 تحميل النتائج الناجحة (CSV)</a>
         <div class="table-container">
           <table id="moxaResultsTable">
             <thead><tr><th>#</th><th>الهدف</th><th>الحالة</th><th>الملاحظة</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+      <div id="moxaHistory" style="display:none; margin-top:20px;">
+        <h3 style="color:var(--text-muted); font-size:13px; margin-bottom:8px;">📜 سجل العمليات السابقة</h3>
+        <div class="table-container" style="max-height:220px;">
+          <table id="moxaHistoryTable">
+            <thead><tr><th>التاريخ</th><th>الحالة</th><th>النجاح</th><th>التقدم</th><th>عرض</th></tr></thead>
             <tbody></tbody>
           </table>
         </div>
@@ -227,7 +261,8 @@ moxaForm.addEventListener('submit',async e=>{
   try{
     const r=await fetch('/start-moxa',{method:'POST',body:fd}); const data=await r.json();
     if(!r.ok) throw new Error(data.detail||'خطأ');
-    currentMoxaJob=data.job_id; moxaStatus.textContent=`✅ بدأ الفحص (${data.total} هدف)`;
+    currentMoxaJob=data.job_id; localStorage.setItem('moxaJob', data.job_id);
+    moxaStatus.textContent=`✅ بدأ الفحص (${data.total} هدف)`;
     moxaResultsContainer.style.display='block'; startMoxaPolling();
   }catch(err){moxaStatus.textContent='❌ '+err.message;btn.disabled=false;}
 });
@@ -246,10 +281,54 @@ async function fetchMoxaStatus(){
       let badge = res.status==='success'?'<span class="badge badge-success">نجح</span>':'<span class="badge badge-fail">فشل</span>';
       tb.innerHTML+=`<tr><td>${data.results.length-i}</td><td dir="ltr" style="text-align:left">${res.target}</td><td>${badge}</td><td dir="ltr" style="text-align:left;font-size:11px">${res.reason||''}</td></tr>`;
     });
-    if(successCount > 0){ const dl = document.getElementById('moxaDownloadLink'); dl.style.display='block'; dl.href='/download-moxa/'+currentMoxaJob; }
-    if(['completed','error','stopped'].includes(data.status)){clearInterval(moxaPollTimer);document.getElementById('moxaBtn').disabled=false;}
+    // تحديث العدادات
+    const sc = data.success_count || successCount || 0;
+    const fc = (data.done || 0) - sc;
+    document.getElementById('moxaSuccessBadge').textContent = '✅ نجح: ' + sc;
+    document.getElementById('moxaFailBadge').textContent = '❌ فشل: ' + fc;
+    document.getElementById('moxaTotalBadge').textContent = '📊 الإجمالي: ' + (data.total || 0);
+    if(sc > 0){ const dl = document.getElementById('moxaDownloadLink'); dl.style.display='block'; dl.href='/download-moxa/'+currentMoxaJob; }
+    if(['completed','error','stopped'].includes(data.status)){clearInterval(moxaPollTimer);moxaPollTimer=null;document.getElementById('moxaBtn').disabled=false;loadMoxaHistory();}
   }catch(e){console.error(e);}
 }
+
+// ========== سجل العمليات + استئناف ==========
+async function loadMoxaHistory(){
+  try{
+    const r = await fetch('/moxa-jobs');
+    const data = await r.json();
+    const el = document.getElementById('moxaHistory');
+    const tb = document.querySelector('#moxaHistoryTable tbody');
+    if(!data.jobs || !data.jobs.length){el.style.display='none';return;}
+    el.style.display='block'; tb.innerHTML='';
+    data.jobs.slice(0,15).forEach(j=>{
+      const d = new Date(j.created_at || Date.now());
+      const dt = d.toLocaleString('ar-EG');
+      const btn = '<button onclick="viewMoxaJob(\'' + j.job_id + '\')" style="padding:4px 12px; font-size:11px; background:rgba(139,92,246,0.2); border:1px solid var(--accent-purple); color:var(--accent-purple); border-radius:6px; cursor:pointer;">عرض</button>';
+      tb.innerHTML += '<tr><td style="font-size:11px">' + dt + '</td><td>' + j.status + '</td><td>' + j.success_count + '/' + j.total + '</td><td>' + j.done + '/' + j.total + '</td><td>' + btn + '</td></tr>';
+    });
+  }catch(e){console.error(e);}
+}
+
+function viewMoxaJob(jobId){
+  currentMoxaJob = jobId;
+  localStorage.setItem('moxaJob', jobId);
+  document.getElementById('moxaResultsContainer').style.display = 'block';
+  fetchMoxaStatus();
+  if(!moxaPollTimer) startMoxaPolling();
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  loadMoxaHistory();
+  const saved = localStorage.getItem('moxaJob');
+  if(saved){
+    currentMoxaJob = saved;
+    document.getElementById('moxaResultsContainer').style.display = 'block';
+    fetchMoxaStatus();
+    moxaPollTimer = setInterval(fetchMoxaStatus, 2000);
+  }
+  setInterval(loadMoxaHistory, 30000);
+});
 </script>
 </body>
 </html>
@@ -278,6 +357,22 @@ async def download_moxa(job_id: str):
     buf.seek(0)
     return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="moxa_success_{job_id}.csv"'})
 
+@app.get("/moxa-jobs")
+async def moxa_jobs_list():
+    items = []
+    for jid, j in MOXA_JOBS.items():
+        items.append({
+            "job_id": jid,
+            "status": j.get("status", ""),
+            "total": j.get("total", 0),
+            "done": j.get("done", 0),
+            "success_count": j.get("success_count", 0),
+            "created_at": j.get("created_at", ""),
+            "user": j.get("user", ""),
+        })
+    items.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    return {"jobs": items}
+
 # ================= ROUTES MOXA =================
 @app.post("/start-moxa")
 async def start_moxa(file: UploadFile = File(...), user: str = Form(...), password: str = Form(...)):
@@ -286,7 +381,13 @@ async def start_moxa(file: UploadFile = File(...), user: str = Form(...), passwo
     targets = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
     if not targets: raise HTTPException(400, "الملف فارغ")
     job_id = str(uuid.uuid4())[:8]
-    MOXA_JOBS[job_id] = {"status": "running", "total": len(targets), "done": 0, "results": []}
+    MOXA_JOBS[job_id] = {
+        "status": "running", "total": len(targets), "done": 0, "results": [],
+        "success_count": 0,
+        "created_at": datetime.utcnow().isoformat(),
+        "user": user,
+    }
+    _save_moxa_jobs()
     asyncio.create_task(run_moxa_job(job_id, targets, user, password))
     return {"job_id": job_id, "total": len(targets)}
 
@@ -297,11 +398,19 @@ async def status_moxa(job_id: str):
 
 async def run_moxa_job(job_id, targets, user, password):
     job = MOXA_JOBS[job_id]
-    for target in targets:
-        res = await moxa_login_async(target, user, password)
-        job["results"].append(res)
-        job["done"] += 1
-    job["status"] = "completed"
+    try:
+        for target in targets:
+            res = await moxa_login_async(target, user, password)
+            job["results"].append(res)
+            job["done"] += 1
+            job["success_count"] = sum(1 for r in job["results"] if r.get("status") == "success")
+            _save_moxa_jobs()
+    except Exception as e:
+        job["status"] = "error"
+        job["error"] = str(e)[:200]
+    else:
+        job["status"] = "completed"
+    _save_moxa_jobs()
 
 async def moxa_login_async(target_str, user, pw, timeout=15000):
     res = {"target": target_str, "status": "failed", "reason": ""}
