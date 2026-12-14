@@ -47,6 +47,27 @@ def _dl_session(host, port, timeout=8):
     s.base = f"http://{host}:{port}" if port else f"http://{host}"
     return s
 
+
+
+def _is_valid_password(val):
+    """يرفض القيم التي تشبه hostname/domain/URL بدلاً من كلمات مرور حقيقية."""
+    if not val or len(val) < 3:
+        return False
+    v = val.lower()
+    # أسماء نطاقات محلية أو URLs
+    if any(v.endswith(x) for x in (".lan", ".local", ".home", ".arpa", ".internal", ".localhost")):
+        return False
+    if "://" in v or v.startswith("www.") or v.startswith("http"):
+        return False
+    # قيمة تشبه FQDN (نطاق كامل بحرفين TLد)
+    if re.fullmatch(r'[a-z0-9-]+\.(com|net|org|lan|local|home|arpa|internal|io|edu|gov)', v):
+        return False
+    # تشبه IPv4
+    if re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}', v):
+        return False
+    # كلمة مرور افتراضية سليمة
+    return True
+
 def _extract_creds_from_config(text):
     """استخراج صارم — يرفض HTML والـ error pages."""
     if not text or len(text) < 10:
@@ -63,6 +84,9 @@ def _extract_creds_from_config(text):
     for key in ("Password", "Passwd", "AdminPassword"):
         m = re.search(rf'^\s*["\']?{key}["\']?\s*[:=]\s*["\']?([^\s"\'<>{{}}]+)', text, re.M | re.I)
         if m: out["password"] = m.group(1); break
+    # فلتر نهائي: ارفض ما لا يشبه كلمة مرور حقيقية
+    if "password" in out and not _is_valid_password(out["password"]):
+        del out["password"]
     return out
 
 
@@ -141,7 +165,7 @@ def _scan_target(host, port, timeout=8):
                 # إذا احتوى الملف على كلمة password بدون pattern واضح
                 if "password" in r.text.lower() or "passwd" in r.text.lower():
                     m = re.search(r'(?:password|passwd)[^a-zA-Z0-9]{0,10}([A-Za-z0-9@#$%^&*_.-]{3,})', r.text, re.I)
-                    if m:
+                    if m and _is_valid_password(m.group(1)):
                         res["username"] = "admin"
                         res["password"] = m.group(1)
                         res["vulnerable"] = True
