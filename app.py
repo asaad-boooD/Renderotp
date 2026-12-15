@@ -137,7 +137,10 @@ td{padding:10px;border-bottom:1px solid var(--border)}
 <div><label>Password:</label><input type="password" id="sms_pass" value="moxa" required></div>
 <div><label>Delay (sec):</label><input type="number" id="sms_delay" value="10" min="3" required></div>
 </div>
-<button type="submit" id="moxaSmsBtn" class="btn btn-purple">📤 Send SMS</button>
+<div style="display:flex;gap:10px;">
+<button type="submit" id="moxaSmsBtn" class="btn btn-purple" style="flex:1;">📤 Send SMS</button>
+<button type="button" id="moxaSmsStopBtn" class="btn" style="flex:1;background:linear-gradient(135deg,#ef4444,#b91c1c);color:white;display:none;">⏹ Stop</button>
+</div>
 </form>
 <div class="status-box" id="moxaSmsStatus"></div>
 <div id="moxaSmsResultsContainer" style="display:none">
@@ -274,6 +277,15 @@ function switchSub(id,btn,prefix){
   var st = document.getElementById('moxaSmsStatus');
   var rc = document.getElementById('moxaSmsResultsContainer');
   var timer = null, current = null;
+  document.getElementById('moxaSmsStopBtn').addEventListener('click', async function(){
+    if(!current) return;
+    if(!confirm('⏹ Stop sending SMS? (current SMS will finish)')) return;
+    try{
+      var r = await fetch('/stop-moxa-sms/' + current, {method:'POST'});
+      var d = await r.json();
+      if(d.ok){ st.textContent = '⏹ Stopping... (finishing current SMS)'; }
+    }catch(e){ console.error(e); }
+  });
   form.addEventListener('submit', async function(e){
     e.preventDefault();
     btn.disabled = true; st.style.display='block'; st.textContent='📤 Uploading...';
@@ -292,6 +304,8 @@ function switchSub(id,btn,prefix){
       current = d.job_id; localStorage.setItem('smsJob', d.job_id);
       st.textContent = '✅ Started (' + d.total + ' messages)';
       rc.style.display = 'block';
+      var sb0 = document.getElementById('moxaSmsStopBtn');
+      if(sb0) sb0.style.display = 'block';
       if(timer) clearInterval(timer);
       timer = setInterval(pollStatus, 2000); pollStatus();
     }catch(err){ st.textContent = '❌ ' + err.message; btn.disabled = false; }
@@ -305,6 +319,8 @@ function switchSub(id,btn,prefix){
       var pct = d.total ? Math.round(d.done/d.total*100) : 0;
       document.getElementById('moxaSmsProgressBar').style.width = pct + '%';
       document.getElementById('moxaSmsProgressText').textContent = d.done + ' / ' + d.total + ' (' + pct + '%) — ' + d.status;
+      var sb = document.getElementById('moxaSmsStopBtn');
+      if(sb){ sb.style.display = (d.status === 'running') ? 'block' : 'none'; }
       var html = '';
       (d.results || []).slice().reverse().forEach(function(x, i){
         var b = x.status === 'success' ? '<span class="badge badge-success">OK</span>' : '<span class="badge badge-fail">FAIL</span>';
@@ -517,21 +533,42 @@ async def status_moxa_sms(jid: str):
     if jid not in MOXA_SMS_JOBS: raise HTTPException(404)
     return MOXA_SMS_JOBS[jid]
 
+@app.post("/stop-moxa-sms/{jid}")
+async def stop_moxa_sms(jid: str):
+    if jid not in MOXA_SMS_JOBS: raise HTTPException(404)
+    job = MOXA_SMS_JOBS[jid]
+    if job.get("status") in ("completed", "error"):
+        return {"ok": False, "message": "Already finished", "done": job.get("done", 0)}
+    job["status"] = "stopped"
+    _save_moxa_sms()
+    return {"ok": True, "done": job.get("done", 0), "total": job.get("total", 0)}
+
 async def _run_moxa_sms(jid, tasks, user, password, delay):
     job = MOXA_SMS_JOBS[jid]
+    stopped = False
     try:
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True, args=["--no-sandbox","--disable-dev-shm-usage"])
             try:
                 for target, phone, msg in tasks:
+                    if job.get("status") == "stopped":
+                        stopped = True; break
                     res = await _moxa_send_one(browser, target, user, password, phone, msg)
                     job["results"].append(res); job["done"] += 1
                     job["success_count"] = sum(1 for r in job["results"] if r.get("status") == "success")
                     _save_moxa_sms()
-                    await asyncio.sleep(delay)
+                    # نوم قابل للمقاطعة — يفحص كل ثانية
+                    for _ in range(max(1, int(delay))):
+                        if job.get("status") == "stopped":
+                            stopped = True; break
+                        await asyncio.sleep(1)
+                    if stopped: break
             finally:
                 await browser.close()
-        job["status"] = "completed"
+        if stopped or job.get("status") == "stopped":
+            job["status"] = "stopped"
+        else:
+            job["status"] = "completed"
     except Exception as e:
         job["status"] = "error"; job["error"] = str(e)[:200]
     _save_moxa_sms()
