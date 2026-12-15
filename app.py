@@ -236,10 +236,10 @@ function switchSub(id,btn,prefix){
       st.textContent = '✅ Started (' + d.total + ' targets)';
       rc.style.display = 'block';
       if(timer) clearInterval(timer);
-      timer = setInterval(fetch, 2000); fetch();
+      timer = setInterval(pollStatus, 2000); pollStatus();
     }catch(err){ st.textContent = '❌ ' + err.message; btn.disabled = false; }
   });
-  async function fetch(){
+  async function pollStatus(){
     if(!current) return;
     try{
       var r = await fetch('/status-moxa/' + current);
@@ -264,7 +264,7 @@ function switchSub(id,btn,prefix){
     }catch(e){ console.error(e); }
   }
   var saved = localStorage.getItem('moxaJob');
-  if(saved){ current = saved; rc.style.display='block'; fetch(); timer = setInterval(fetch, 2000); }
+  if(saved){ current = saved; rc.style.display='block'; pollStatus(); timer = setInterval(pollStatus, 2000); }
 })();
 
 // ===== MOXA SMS =====
@@ -293,10 +293,10 @@ function switchSub(id,btn,prefix){
       st.textContent = '✅ Started (' + d.total + ' messages)';
       rc.style.display = 'block';
       if(timer) clearInterval(timer);
-      timer = setInterval(fetch, 2000); fetch();
+      timer = setInterval(pollStatus, 2000); pollStatus();
     }catch(err){ st.textContent = '❌ ' + err.message; btn.disabled = false; }
   });
-  async function fetch(){
+  async function pollStatus(){
     if(!current) return;
     try{
       var r = await fetch('/status-moxa-sms/' + current);
@@ -315,7 +315,7 @@ function switchSub(id,btn,prefix){
     }catch(e){ console.error(e); }
   }
   var saved = localStorage.getItem('smsJob');
-  if(saved){ current = saved; rc.style.display='block'; fetch(); timer = setInterval(fetch, 2000); }
+  if(saved){ current = saved; rc.style.display='block'; pollStatus(); timer = setInterval(pollStatus, 2000); }
 })();
 
 // ===== IP RANGE SCANNER =====
@@ -344,7 +344,7 @@ function switchSub(id,btn,prefix){
       st.textContent = '✅ Started';
       rc.style.display = 'block';
       if(timer) clearInterval(timer);
-      timer = setInterval(fetch, 2000); fetch();
+      timer = setInterval(pollStatus, 2000); pollStatus();
     }catch(err){ st.textContent = '❌ ' + err.message; btn.disabled = false; }
   });
 
@@ -356,11 +356,11 @@ function switchSub(id,btn,prefix){
       var d = await r.json();
       if(!r.ok) throw new Error(d.detail || 'Error');
       if(timer) clearInterval(timer);
-      timer = setInterval(fetch, 2000); fetch();
+      timer = setInterval(pollStatus, 2000); pollStatus();
     }catch(err){ alert('Error: ' + err.message); this.disabled = false; }
   });
 
-  async function fetch(){
+  async function pollStatus(){
     if(!current) return;
     try{
       var r = await fetch('/status-range/' + current);
@@ -399,7 +399,7 @@ function switchSub(id,btn,prefix){
     }catch(e){ console.error(e); }
   }
   var saved = localStorage.getItem('rangeJob');
-  if(saved){ current = saved; rc.style.display='block'; fetch(); timer = setInterval(fetch, 2000); }
+  if(saved){ current = saved; rc.style.display='block'; pollStatus(); timer = setInterval(pollStatus, 2000); }
 })();
 </script>
 </body></html>"""
