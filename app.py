@@ -115,7 +115,7 @@ td{padding:10px;border-bottom:1px solid var(--border)}
 <span class="badge badge-fail" id="moxaFailBadge">❌ Fail: 0</span>
 <span class="badge" style="background:rgba(255,255,255,.1);color:var(--muted)" id="moxaTotalBadge">📊 Total: 0</span>
 </div>
-<a id="moxaDownloadLink" class="download-link" href="#">📥 Download CSV</a>
+<a id="moxaDownloadLink" class="download-link" href="#">📥 Download TXT (IP:port)</a>
 <div class="table-container"><table id="moxaResultsTable">
 <thead><tr><th>#</th><th>Target</th><th>Status</th><th>Reason</th></tr></thead>
 <tbody></tbody></table></div>
@@ -262,7 +262,7 @@ function switchSub(id,btn,prefix){
       document.getElementById('moxaSuccessBadge').textContent = '✅ Success: ' + sc;
       document.getElementById('moxaFailBadge').textContent = '❌ Fail: ' + ((d.done||0) - sc);
       document.getElementById('moxaTotalBadge').textContent = '📊 Total: ' + (d.total||0);
-      if(sc > 0){ var dl = document.getElementById('moxaDownloadLink'); dl.style.display='block'; dl.href='/download-moxa/' + current; }
+      if(sc > 0){ var dl = document.getElementById('moxaDownloadLink'); dl.style.display='block'; dl.href='/download-moxa-txt/' + current; }
       if(['completed','error','stopped'].indexOf(d.status) !== -1){ clearInterval(timer); btn.disabled = false; }
     }catch(e){ console.error(e); }
   }
@@ -457,6 +457,27 @@ async def download_moxa(jid: str):
     if n == 0: raise HTTPException(400, "No successful results")
     buf.seek(0)
     return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="moxa_success_{jid}.csv"'})
+
+
+@app.get("/download-moxa-txt/{jid}")
+async def download_moxa_txt(jid: str):
+    job = MOXA_JOBS.get(jid)
+    if not job:
+        raise HTTPException(404, "Job not found")
+    targets = []
+    for r in job.get("results", []):
+        if str(r.get("status", "")).lower() == "success":
+            t = str(r.get("target", "")).strip()
+            if t and "://" not in t and ":" not in t:
+                t = t + ":80"
+            if t:
+                targets.append(t)
+    content = "\n".join(targets) + ("\n" if targets else "")
+    return StreamingResponse(
+        iter([content]),
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="moxa_success_{jid}.txt"'}
+    )
 
 async def _run_moxa(jid, targets, user, password):
     job = MOXA_JOBS[jid]
