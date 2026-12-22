@@ -508,6 +508,7 @@ function switchSub(id,btn,prefix){
     nextBtn.textContent = '⏳ Processing...';
     var count = parseInt(document.getElementById('urlQueueCount').value || '1');
     try{
+      listEl.innerHTML = '';
       var r = await fetch('/next-url/' + current + '?count=' + count, {method:'POST'});
       var d = await r.json();
       if(d.results && d.results.length){ d.results.forEach(showResult); }
@@ -524,7 +525,7 @@ function switchSub(id,btn,prefix){
     fetch('/status-url-queue/' + saved).then(function(r){ return r.json(); }).then(function(d){
       if(d.detail) return;
       updateProgress(d.processed, d.total);
-      if(d.results && d.results.length){ d.results.forEach(showResult); }
+      if(d.results && d.results.length){ showResult(d.results[d.results.length - 1]); }
       if(d.processed > 0){ downloadLink.style.display = 'inline-block'; downloadLink.href = '/download-url-queue/' + current; }
       nextBtn.style.display = 'block';
       if(d.processed >= d.total){ nextBtn.textContent = '✅ All Done'; nextBtn.disabled = true; }
@@ -968,6 +969,11 @@ async def _process_urls_batch(jid, urls_with_idx, timeout):
     results = []
     shot_dir = os.path.join(SHOT_DIR, "urlq_" + jid)
     os.makedirs(shot_dir, exist_ok=True)
+    try:
+        for _f in os.listdir(shot_dir):
+            try: os.remove(os.path.join(shot_dir, _f))
+            except Exception: pass
+    except Exception: pass
     try:
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True, args=["--no-sandbox","--disable-dev-shm-usage","--disable-gpu"])
