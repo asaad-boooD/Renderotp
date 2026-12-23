@@ -1,20 +1,10 @@
-import asyncio
-import base64
-import csv
-import io
-import json
-import os
-import socket
-import tempfile
-import uuid
+import asyncio, base64, csv, io, json, os, socket, tempfile, uuid
 from datetime import datetime
-
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import HTMLResponse, StreamingResponse, FileResponse
 from playwright.async_api import async_playwright
 
 app = FastAPI(title="Renderotp")
-
 BASE_TMP = tempfile.gettempdir()
 SHOT_DIR = os.path.join(BASE_TMP, "renderotp_shots")
 os.makedirs(SHOT_DIR, exist_ok=True)
@@ -22,49 +12,44 @@ os.makedirs(SHOT_DIR, exist_ok=True)
 def _load(p):
     if os.path.exists(p):
         try:
-            with open(p, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
+            with open(p, "r", encoding="utf-8") as f: return json.load(f)
+        except Exception: pass
     return {}
 
 def _save(p, d):
     try:
-        with open(p, "w", encoding="utf-8") as f:
-            json.dump(d, f, ensure_ascii=False)
-    except Exception:
-        pass
+        with open(p, "w", encoding="utf-8") as f: json.dump(d, f, ensure_ascii=False)
+    except Exception: pass
 
 MOXA_JOBS = _load(os.path.join(BASE_TMP, "moxa_jobs.json"))
 MOXA_SMS_JOBS = _load(os.path.join(BASE_TMP, "moxa_sms_jobs.json"))
 RANGE_JOBS = _load(os.path.join(BASE_TMP, "range_jobs.json"))
-URL_QUEUE_JOBS = _load(os.path.join(BASE_TMP, "url_queue_jobs.json"))
+ROUTER_JOBS = _load(os.path.join(BASE_TMP, "router_jobs.json"))
 
 def _save_moxa(): _save(os.path.join(BASE_TMP, "moxa_jobs.json"), MOXA_JOBS)
 def _save_moxa_sms(): _save(os.path.join(BASE_TMP, "moxa_sms_jobs.json"), MOXA_SMS_JOBS)
 def _save_range(): _save(os.path.join(BASE_TMP, "range_jobs.json"), RANGE_JOBS)
-def _save_url_queue(): _save(os.path.join(BASE_TMP, "url_queue_jobs.json"), URL_QUEUE_JOBS)
+def _save_router(): _save(os.path.join(BASE_TMP, "router_jobs.json"), ROUTER_JOBS)
+
+for _jid, _job in list(ROUTER_JOBS.items()):
+    if _job.get("status") == "running":
+        _job["status"] = "stopped"; _job["error"] = "interrupted"
+_save_router()
 
 ROUTER_KEYWORDS = {
     "4g router": 5, "3g router": 5, "lte router": 5, "cellular router": 5,
-    "sim router": 5, "mobile router": 5,
-    "4g modem": 5, "3g modem": 5, "lte modem": 5, "cellular modem": 5,
-    "cellular gateway": 5, "4g gateway": 5, "lte gateway": 5,
-    "oncell": 5,
-    "sim card": 5, "sim-card": 5, "simcard": 5, "usim": 5,
-    "imsi": 5, "imei": 5, "iccid": 5,
-    "4g-lte": 5, "lte-a": 5,
-    "teltonika": 4, "robustel": 4, "cradlepoint": 4, "peplink": 4,
-    "sierra wireless": 4, "moxa": 3,
-    "4g": 2, "3g": 2, "lte": 2, "cellular": 2, "wwan": 2, "hspa": 2, "umts": 2,
-    "router": 2, "modem": 2, "gateway": 2,
-    "apn": 1, "sim": 1,
+    "sim router": 5, "mobile router": 5, "4g modem": 5, "3g modem": 5,
+    "lte modem": 5, "cellular modem": 5, "cellular gateway": 5,
+    "4g gateway": 5, "lte gateway": 5, "oncell": 5, "sim card": 5,
+    "sim-card": 5, "simcard": 5, "usim": 5, "imsi": 5, "imei": 5,
+    "iccid": 5, "4g-lte": 5, "lte-a": 5, "teltonika": 4, "robustel": 4,
+    "cradlepoint": 4, "peplink": 4, "sierra wireless": 4, "moxa": 3,
+    "4g": 2, "3g": 2, "lte": 2, "cellular": 2, "wwan": 2, "hspa": 2,
+    "umts": 2, "router": 2, "modem": 2, "gateway": 2, "apn": 1, "sim": 1,
 }
 ROUTER_THRESHOLD = 4
 
-
-
-INDEX_HTML = """<!DOCTYPE html>
+INDEX_HTML = r'''<!DOCTYPE html>
 <html dir="rtl" lang="ar">
 <head>
 <meta charset="utf-8">
@@ -112,6 +97,8 @@ td{padding:10px;border-bottom:1px solid rgba(255,255,255,.08)}
 .badge-fail{background:rgba(239,68,68,.2);color:#f87171}
 .badge-normal{background:rgba(148,163,184,.2);color:#94a3b8}
 .download-link{display:inline-block;margin-top:15px;text-decoration:none;color:#fff;padding:10px 20px;background:rgba(16,185,129,.2);border:1px solid #10b981;border-radius:8px;font-size:14px;font-weight:600}
+.router-banner{padding:20px;background:rgba(16,185,129,.15);border:2px solid #10b981;border-radius:12px;text-align:center;margin-bottom:15px}
+.router-list{background:rgba(0,0,0,.3);padding:12px;border-radius:10px;font-family:monospace;font-size:12px;max-height:250px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;direction:ltr;text-align:left}
 </style>
 </head>
 <body>
@@ -130,7 +117,7 @@ td{padding:10px;border-bottom:1px solid rgba(255,255,255,.08)}
 </div>
 
 <div id="moxa-login" data-subcontent="moxa" style="display:block">
-<h2>Moxa OnCell Login</h2>
+<h2>Moxa Login</h2>
 <form id="moxaForm">
 <label>Targets (IP or IP:Port):</label>
 <input type="file" id="moxa_file" accept=".txt" required>
@@ -149,7 +136,7 @@ td{padding:10px;border-bottom:1px solid rgba(255,255,255,.08)}
 <span class="badge badge-fail" id="moxaFailBadge">❌ Fail: 0</span>
 <span class="badge" style="background:rgba(255,255,255,.1);color:#9ca3af" id="moxaTotalBadge">📊 Total: 0</span>
 </div>
-<a id="moxaDownloadLink" class="download-link" href="#" style="display:none">📥 Download TXT (IP:port)</a>
+<a id="moxaDownloadLink" class="download-link" href="#" style="display:none">📥 Download TXT</a>
 <div class="table-container"><table id="moxaResultsTable">
 <thead><tr><th>#</th><th>Target</th><th>Status</th><th>Reason</th></tr></thead>
 <tbody></tbody></table></div>
@@ -195,7 +182,7 @@ td{padding:10px;border-bottom:1px solid rgba(255,255,255,.08)}
 </div>
 
 <div id="insp-single" data-subcontent="insp" style="display:block">
-<h2>🕵️ Inspect Single Page</h2>
+<h2>Inspect Single Page</h2>
 <form action="/inspect" method="get" target="_blank">
 <label>URL:</label>
 <input type="text" name="url" placeholder="example.com" required>
@@ -204,7 +191,7 @@ td{padding:10px;border-bottom:1px solid rgba(255,255,255,.08)}
 </div>
 
 <div id="insp-range" data-subcontent="insp" style="display:none">
-<h2>📡 IP Range Scanner</h2>
+<h2>IP Range Scanner</h2>
 <form id="rangeForm">
 <div class="grid-2">
 <div><label>Start IP:</label><input type="text" id="range_start" placeholder="192.168.1.1" value="192.168.1.1" required></div>
@@ -236,17 +223,17 @@ td{padding:10px;border-bottom:1px solid rgba(255,255,255,.08)}
 
 <div id="insp-queue" data-subcontent="insp" style="display:none">
 <h2>🎯 Auto Router Scanner</h2>
-<p style="color:#9ca3af;font-size:13px;margin-bottom:15px;">ارفع الملف — سيبدأ الفحص التلقائي لكل الروابط، يحفظ الراوترات (SIM/4G/3G)، ويعرض ملخصاً مع زر تحميل.</p>
+<p style="color:#9ca3af;font-size:13px;margin-bottom:15px;">ارفع الملف — سيبدأ الفحص التلقائي، يحفظ الراوترات (SIM/4G/3G)، ويعرض ملخصاً مع زر تحميل.</p>
 <form id="scanAllForm">
-<label>ملف الروابط (سطر لكل رابط):</label>
+<label>URLs file (one per line):</label>
 <input type="file" id="scanAllFile" accept=".txt" required>
 <div class="grid-3">
 <div><label>Timeout (ms):</label><input type="number" id="scanAllTimeout" value="10000" min="3000" max="60000" required></div>
 <div><label>Concurrent:</label><input type="number" id="scanAllConc" value="3" min="1" max="5" required></div>
-<div style="display:flex;align-items:flex-end;padding-bottom:16px;"><button type="submit" id="scanAllBtn" class="btn btn-green" style="margin:0">🚀 Scan All</button></div>
+<div style="display:flex;align-items:flex-end"><button type="submit" id="scanAllBtn" class="btn btn-green" style="margin:0">🚀 Scan All</button></div>
 </div>
 </form>
-<div style="margin-top:10px;"><button type="button" id="scanAllStopBtn" class="btn btn-red" style="display:none">⏹ Stop</button></div>
+<div style="margin-top:10px"><button type="button" id="scanAllStopBtn" class="btn btn-red" style="display:none">⏹ Stop</button></div>
 <div class="status-box" id="scanAllStatus"></div>
 <div id="scanAllResults" style="display:none">
 <div class="progress-wrap"><div class="progress-bar" id="scanAllProgressBar" style="width:0%"></div></div>
@@ -256,22 +243,22 @@ td{padding:10px;border-bottom:1px solid rgba(255,255,255,.08)}
 <span class="badge badge-fail" id="scanAllFailBadge">❌ Failed: 0</span>
 <span class="badge" style="background:rgba(255,255,255,.1);color:#9ca3af" id="scanAllDoneBadge">✅ Done: 0</span>
 </div>
-<div id="scanAllSuccessBanner" style="display:none;padding:20px;background:rgba(16,185,129,.15);border:2px solid #10b981;border-radius:12px;text-align:center;margin-bottom:15px">
+<div id="scanAllSuccessBanner" class="router-banner" style="display:none">
 <div style="font-size:20px;font-weight:700;color:#10b981;margin-bottom:8px">🎉 Success!</div>
 <div id="scanAllSuccessText" style="color:#e2e8f0;margin-bottom:12px"></div>
 <a id="scanAllDownloadBtn" class="download-link" href="#">📥 Download Router URLs (TXT)</a>
 </div>
 <h3 style="color:#9ca3af;font-size:14px;margin:15px 0 8px">🎯 Routers Found:</h3>
-<div id="scanAllRouterList" style="background:rgba(0,0,0,.3);padding:12px;border-radius:10px;font-family:monospace;font-size:12px;max-height:250px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;direction:ltr;text-align:left">(none yet)</div>
-<h3 style="color:#9ca3af;font-size:14px;margin:15px 0 8px">📋 Recent Results (last 100):</h3>
+<div id="scanAllRouterList" class="router-list">(none yet)</div>
+<h3 style="color:#9ca3af;font-size:14px;margin:15px 0 8px">📋 Recent Results:</h3>
 <div class="table-container"><table>
 <thead><tr><th>#</th><th>URL</th><th>Title</th><th>Type</th><th>Score</th></tr></thead>
 <tbody id="scanAllTableBody"></tbody>
 </table></div>
 </div>
 </div>
-</div>
 
+</div>
 </div>
 
 <script>
@@ -289,9 +276,9 @@ function switchSub(id,btn,prefix){
   document.getElementById(id).style.display='block';
 }
 
-// ===== MOXA LOGIN =====
 (function(){
-  var form = document.getElementById('moxaForm');
+try{
+  var form = document.getElementById('moxaForm'); if(!form) return;
   var btn = document.getElementById('moxaBtn');
   var st = document.getElementById('moxaStatus');
   var rc = document.getElementById('moxaResultsContainer');
@@ -308,7 +295,7 @@ function switchSub(id,btn,prefix){
       var d = await r.json();
       if(!r.ok) throw new Error(d.detail || 'Error');
       current = d.job_id; localStorage.setItem('moxaJob', d.job_id);
-      st.textContent = 'Started (' + d.total + ' targets)';
+      st.textContent = 'Started (' + d.total + ')';
       rc.style.display = 'block';
       if(timer) clearInterval(timer);
       timer = setInterval(pollMoxa, 2000); pollMoxa();
@@ -322,28 +309,29 @@ function switchSub(id,btn,prefix){
       if(d.detail){ clearInterval(timer); return; }
       var pct = d.total ? Math.round(d.done/d.total*100) : 0;
       document.getElementById('moxaProgressBar').style.width = pct + '%';
-      document.getElementById('moxaProgressText').textContent = d.done + ' / ' + d.total + ' (' + pct + '%) - ' + d.status;
+      document.getElementById('moxaProgressText').textContent = d.done + '/' + d.total + ' (' + pct + '%) - ' + d.status;
       var sc = 0, html = '';
       (d.results || []).slice().reverse().forEach(function(x, i){
         if(x.status === 'success') sc++;
         var b = x.status === 'success' ? '<span class="badge badge-success">OK</span>' : '<span class="badge badge-fail">FAIL</span>';
-        html += '<tr><td>' + (d.results.length - i) + '</td><td dir="ltr">' + x.target + '</td><td>' + b + '</td><td dir="ltr" style="font-size:11px">' + (x.reason||'') + '</td></tr>';
+        html += '<tr><td>' + (d.results.length-i) + '</td><td dir="ltr">' + x.target + '</td><td>' + b + '</td><td dir="ltr" style="font-size:11px">' + (x.reason||'') + '</td></tr>';
       });
       document.querySelector('#moxaResultsTable tbody').innerHTML = html;
       document.getElementById('moxaSuccessBadge').textContent = '✅ Success: ' + sc;
-      document.getElementById('moxaFailBadge').textContent = '❌ Fail: ' + ((d.done||0) - sc);
+      document.getElementById('moxaFailBadge').textContent = '❌ Fail: ' + ((d.done||0)-sc);
       document.getElementById('moxaTotalBadge').textContent = '📊 Total: ' + (d.total||0);
-      if(sc > 0){ var dl = document.getElementById('moxaDownloadLink'); dl.style.display='inline-block'; dl.href='/download-moxa-txt/' + current; }
-      if(['completed','error','stopped'].indexOf(d.status) !== -1){ clearInterval(timer); btn.disabled = false; }
-    }catch(e){ console.error(e); }
+      if(sc > 0){ var dl = document.getElementById('moxaDownloadLink'); dl.style.display='inline-block'; dl.href='/download-moxa-txt/'+current; }
+      if(['completed','error','stopped'].indexOf(d.status)!==-1){ clearInterval(timer); btn.disabled=false; }
+    }catch(e){}
   }
   var saved = localStorage.getItem('moxaJob');
   if(saved){ current = saved; rc.style.display='block'; pollMoxa(); timer = setInterval(pollMoxa, 2000); }
+}catch(e){ console.error('MoxaLogin:', e); }
 })();
 
-// ===== MOXA SMS =====
 (function(){
-  var form = document.getElementById('moxaSmsForm');
+try{
+  var form = document.getElementById('moxaSmsForm'); if(!form) return;
   var btn = document.getElementById('moxaSmsBtn');
   var stopBtn = document.getElementById('moxaSmsStopBtn');
   var st = document.getElementById('moxaSmsStatus');
@@ -351,11 +339,8 @@ function switchSub(id,btn,prefix){
   var timer = null, current = null;
   stopBtn.addEventListener('click', async function(){
     if(!current) return;
-    if(!confirm('Stop sending SMS?')) return;
-    try{
-      await fetch('/stop-moxa-sms/' + current, {method:'POST'});
-      st.textContent = 'Stopping... (finishing current SMS)';
-    }catch(e){ console.error(e); }
+    if(!confirm('Stop?')) return;
+    try{ await fetch('/stop-moxa-sms/'+current, {method:'POST'}); st.textContent='Stopping...'; }catch(e){}
   });
   form.addEventListener('submit', async function(e){
     e.preventDefault();
@@ -373,9 +358,8 @@ function switchSub(id,btn,prefix){
       var d = await r.json();
       if(!r.ok) throw new Error(d.detail || 'Error');
       current = d.job_id; localStorage.setItem('smsJob', d.job_id);
-      st.textContent = 'Started (' + d.total + ' messages)';
-      rc.style.display = 'block';
-      stopBtn.style.display = 'block';
+      st.textContent = 'Started (' + d.total + ')';
+      rc.style.display = 'block'; stopBtn.style.display = 'block';
       if(timer) clearInterval(timer);
       timer = setInterval(pollSms, 2000); pollSms();
     }catch(err){ st.textContent = 'Error: ' + err.message; btn.disabled = false; }
@@ -388,25 +372,25 @@ function switchSub(id,btn,prefix){
       if(d.detail){ clearInterval(timer); return; }
       var pct = d.total ? Math.round(d.done/d.total*100) : 0;
       document.getElementById('moxaSmsProgressBar').style.width = pct + '%';
-      document.getElementById('moxaSmsProgressText').textContent = d.done + ' / ' + d.total + ' (' + pct + '%) - ' + d.status;
+      document.getElementById('moxaSmsProgressText').textContent = d.done + '/' + d.total + ' (' + pct + '%) - ' + d.status;
       stopBtn.style.display = (d.status === 'running') ? 'block' : 'none';
       var html = '';
       (d.results || []).slice().reverse().forEach(function(x, i){
         var b = x.status === 'success' ? '<span class="badge badge-success">OK</span>' : '<span class="badge badge-fail">FAIL</span>';
-        html += '<tr><td>' + (d.results.length - i) + '</td><td dir="ltr">' + x.target + '</td><td dir="ltr">' + x.phone + '</td><td>' + b + '</td><td dir="ltr" style="font-size:11px">' + (x.reason||'') + '</td></tr>';
+        html += '<tr><td>' + (d.results.length-i) + '</td><td dir="ltr">' + x.target + '</td><td dir="ltr">' + x.phone + '</td><td>' + b + '</td><td dir="ltr" style="font-size:11px">' + (x.reason||'') + '</td></tr>';
       });
       document.querySelector('#moxaSmsResultsTable tbody').innerHTML = html;
-      if(['completed','error','stopped'].indexOf(d.status) !== -1){ clearInterval(timer); btn.disabled = false; stopBtn.style.display = 'none'; }
-    }catch(e){ console.error(e); }
+      if(['completed','error','stopped'].indexOf(d.status)!==-1){ clearInterval(timer); btn.disabled=false; stopBtn.style.display='none'; }
+    }catch(e){}
   }
   var saved = localStorage.getItem('smsJob');
   if(saved){ current = saved; rc.style.display='block'; pollSms(); timer = setInterval(pollSms, 2000); }
+}catch(e){ console.error('MoxaSMS:', e); }
 })();
 
-// ===== IP RANGE =====
 (function(){
-  var form = document.getElementById('rangeForm');
-  if(!form) return;
+try{
+  var form = document.getElementById('rangeForm'); if(!form) return;
   var btn = document.getElementById('rangeBtn');
   var st = document.getElementById('rangeStatus');
   var rc = document.getElementById('rangeResultsContainer');
@@ -432,14 +416,12 @@ function switchSub(id,btn,prefix){
     }catch(err){ st.textContent = 'Error: ' + err.message; btn.disabled = false; }
   });
   document.getElementById('rangeContinueBtn').addEventListener('click', async function(){
-    if(!current) return;
-    this.disabled = true;
+    if(!current) return; this.disabled = true;
     try{
-      var r = await fetch('/continue-range/' + current, {method:'POST'});
-      if(!r.ok) throw new Error('Error');
+      await fetch('/continue-range/'+current, {method:'POST'});
       if(timer) clearInterval(timer);
       timer = setInterval(pollRange, 2000); pollRange();
-    }catch(err){ alert('Error: ' + err.message); this.disabled = false; }
+    }catch(err){ alert('Error'); this.disabled = false; }
   });
   async function pollRange(){
     if(!current) return;
@@ -449,63 +431,53 @@ function switchSub(id,btn,prefix){
       if(d.detail){ clearInterval(timer); return; }
       var results = d.results || [];
       var ok = 0, fail = 0;
-      results.forEach(function(x){ if(x.status === 'ok') ok++; else fail++; });
-      document.getElementById('rangeProgressText').textContent = 'Status: ' + d.status + ' | Processed: ' + d.processed + ' | Last: ' + (d.last_ip||'-');
+      results.forEach(function(x){ if(x.status==='ok') ok++; else fail++; });
+      document.getElementById('rangeProgressText').textContent = 'Status: ' + d.status + ' | Done: ' + d.processed;
       document.getElementById('rangeOkBadge').textContent = '✅ OK: ' + ok;
       document.getElementById('rangeFailBadge').textContent = '❌ Fail: ' + fail;
       document.getElementById('rangeTotalBadge').textContent = '📊 Total: ' + results.length;
       var html = '';
       results.slice(-200).reverse().forEach(function(x, i){
         var b = x.status === 'ok' ? '<span class="badge badge-success">OK</span>' : '<span class="badge badge-fail">FAIL</span>';
-        var shot = x.has_screenshot ? '<a href="/range-screenshot/' + current + '/' + x.ip + '/' + x.port + '" target="_blank" style="color:#38bdf8">📸</a>' : '-';
-        var srv = (x.server || '').substring(0,40);
-        var ttl = (x.title || '').substring(0,50);
-        html += '<tr><td>' + (results.length-i) + '</td><td dir="ltr">' + x.ip + '</td><td>' + x.port + '</td><td dir="ltr" style="font-size:11px">' + (srv||'-') + '</td><td dir="ltr" style="font-size:11px">' + (ttl||'-') + '</td><td>' + b + '</td><td>' + shot + '</td></tr>';
+        var shot = x.has_screenshot ? '<a href="/range-screenshot/'+current+'/'+x.ip+'/'+x.port+'" target="_blank" style="color:#38bdf8">📸</a>' : '-';
+        html += '<tr><td>'+(results.length-i)+'</td><td dir="ltr">'+x.ip+'</td><td>'+x.port+'</td><td dir="ltr" style="font-size:11px">'+(x.server||'-')+'</td><td dir="ltr" style="font-size:11px">'+((x.title||'').substring(0,50))+'</td><td>'+b+'</td><td>'+shot+'</td></tr>';
       });
       document.querySelector('#rangeResultsTable tbody').innerHTML = html;
-      if(results.length > 0){ var dl = document.getElementById('rangeDownloadLink'); dl.style.display='inline-block'; dl.href='/download-range/' + current; }
+      if(results.length > 0){ var dl = document.getElementById('rangeDownloadLink'); dl.style.display='inline-block'; dl.href='/download-range/'+current; }
       var cb = document.getElementById('rangeContinueBtn');
       cb.style.display = (d.status === 'paused') ? 'inline-block' : 'none';
       if(d.status === 'paused') cb.disabled = false;
-      if(d.status === 'completed' || d.status === 'error'){ clearInterval(timer); btn.disabled = false; }
-    }catch(e){ console.error(e); }
+      if(d.status === 'completed' || d.status === 'error'){ clearInterval(timer); btn.disabled=false; }
+    }catch(e){}
   }
   var saved = localStorage.getItem('rangeJob');
   if(saved){ current = saved; rc.style.display='block'; pollRange(); timer = setInterval(pollRange, 2000); }
+}catch(e){ console.error('Range:', e); }
 })();
 
-// ===== AUTO SCANNER =====
 (function(){
-  var form = document.getElementById('scanAllForm');
-  if(!form) return;
+try{
+  var form = document.getElementById('scanAllForm'); if(!form) return;
   var btn = document.getElementById('scanAllBtn');
   var stopBtn = document.getElementById('scanAllStopBtn');
   var st = document.getElementById('scanAllStatus');
   var rc = document.getElementById('scanAllResults');
   var timer = null, current = null;
-
   function esc(s){
     if(!s) return '';
     return String(s).replace(/[&<>"']/g, function(c){
       return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
     });
   }
-
   stopBtn.addEventListener('click', async function(){
     if(!current) return;
-    if(!confirm('Stop scanning?')) return;
-    try{
-      await fetch('/stop-scan-all/' + current, {method:'POST'});
-      st.textContent = 'Stopping...';
-    }catch(e){ console.error(e); }
+    if(!confirm('Stop?')) return;
+    try{ await fetch('/stop-scan-all/'+current, {method:'POST'}); st.textContent='Stopping...'; }catch(e){}
   });
-
   form.addEventListener('submit', async function(e){
     e.preventDefault();
-    btn.disabled = true;
-    btn.textContent = '⏳ Uploading...';
-    st.style.display = 'block';
-    st.textContent = 'Uploading...';
+    btn.disabled = true; btn.textContent = '⏳ Uploading...';
+    st.style.display = 'block'; st.textContent = 'Uploading...';
     var fd = new FormData();
     fd.append('file', document.getElementById('scanAllFile').files[0]);
     fd.append('timeout', document.getElementById('scanAllTimeout').value);
@@ -514,24 +486,16 @@ function switchSub(id,btn,prefix){
       var r = await fetch('/scan-all-urls', {method:'POST', body:fd});
       var d = await r.json();
       if(!r.ok) throw new Error(d.detail || 'Error');
-      current = d.job_id;
-      localStorage.setItem('scanAllJob', d.job_id);
+      current = d.job_id; localStorage.setItem('scanAllJob', d.job_id);
       st.textContent = 'Scanning ' + d.total + ' URLs...';
-      rc.style.display = 'block';
-      stopBtn.style.display = 'block';
+      rc.style.display = 'block'; stopBtn.style.display = 'block';
       btn.textContent = '⏳ Scanning...';
       document.getElementById('scanAllSuccessBanner').style.display = 'none';
       document.getElementById('scanAllRouterList').textContent = '(none yet)';
       if(timer) clearInterval(timer);
-      timer = setInterval(poll, 2000);
-      poll();
-    }catch(err){
-      st.textContent = 'Error: ' + err.message;
-      btn.disabled = false;
-      btn.textContent = '🚀 Scan All';
-    }
+      timer = setInterval(poll, 2000); poll();
+    }catch(err){ st.textContent = 'Error: ' + err.message; btn.disabled = false; btn.textContent = '🚀 Scan All'; }
   });
-
   async function poll(){
     if(!current) return;
     try{
@@ -540,7 +504,7 @@ function switchSub(id,btn,prefix){
       if(d.detail){ clearInterval(timer); return; }
       var pct = d.total ? Math.round(d.done/d.total*100) : 0;
       document.getElementById('scanAllProgressBar').style.width = pct + '%';
-      document.getElementById('scanAllProgressText').textContent = d.done + ' / ' + d.total + ' (' + pct + '%) - ' + d.status;
+      document.getElementById('scanAllProgressText').textContent = d.done + '/' + d.total + ' (' + pct + '%) - ' + d.status;
       var routers = d.routers || [];
       var results = d.results || [];
       document.getElementById('scanAllRouterBadge').textContent = '🎯 Routers: ' + routers.length;
@@ -548,9 +512,7 @@ function switchSub(id,btn,prefix){
       results.forEach(function(x){ if(x.status !== 'ok') failCount++; });
       document.getElementById('scanAllFailBadge').textContent = '❌ Failed: ' + failCount;
       document.getElementById('scanAllDoneBadge').textContent = '✅ Done: ' + d.done;
-      if(routers.length > 0){
-        document.getElementById('scanAllRouterList').textContent = routers.join('\n');
-      }
+      if(routers.length > 0) document.getElementById('scanAllRouterList').textContent = routers.join('\n');
       var html = '';
       results.slice().reverse().forEach(function(x, i){
         var badge = x.is_router 
@@ -558,42 +520,28 @@ function switchSub(id,btn,prefix){
           : (x.status === 'ok' ? '<span class="badge badge-normal">⚪ NORMAL</span>' : '<span class="badge badge-fail">❌ FAIL</span>');
         var title = esc(x.title || '-');
         if(title.length > 40) title = title.substring(0,40) + '...';
-        html += '<tr><td>' + (x.index + 1) + '</td>'
-              + '<td dir="ltr" style="max-width:180px;overflow:hidden;text-overflow:ellipsis">' + esc(x.url) + '</td>'
-              + '<td dir="ltr" style="max-width:150px;overflow:hidden;text-overflow:ellipsis;font-size:11px">' + title + '</td>'
-              + '<td>' + badge + '</td>'
-              + '<td>' + (x.score||0) + '</td></tr>';
+        html += '<tr><td>'+(x.index+1)+'</td><td dir="ltr" style="max-width:180px;overflow:hidden;text-overflow:ellipsis">'+esc(x.url)+'</td><td dir="ltr" style="max-width:150px;overflow:hidden;text-overflow:ellipsis;font-size:11px">'+title+'</td><td>'+badge+'</td><td>'+(x.score||0)+'</td></tr>';
       });
       document.getElementById('scanAllTableBody').innerHTML = html;
       stopBtn.style.display = (d.status === 'running') ? 'block' : 'none';
       if(d.status === 'completed' || d.status === 'stopped' || d.status === 'error'){
-        clearInterval(timer);
-        btn.disabled = false;
-        btn.textContent = '🚀 Scan All';
-        stopBtn.style.display = 'none';
+        clearInterval(timer); btn.disabled = false; btn.textContent = '🚀 Scan All'; stopBtn.style.display = 'none';
         if(routers.length > 0){
           document.getElementById('scanAllSuccessBanner').style.display = 'block';
           document.getElementById('scanAllSuccessText').textContent = '🎯 ' + routers.length + ' router(s) found out of ' + d.total + ' URLs';
-          var dl = document.getElementById('scanAllDownloadBtn');
-          dl.href = '/download-routers/' + current;
+          document.getElementById('scanAllDownloadBtn').href = '/download-routers/' + current;
         } else {
           st.textContent = 'Done - 0 routers found';
         }
       }
-    }catch(e){ console.error(e); }
+    }catch(e){}
   }
-
   var saved = localStorage.getItem('scanAllJob');
-  if(saved){
-    current = saved;
-    rc.style.display = 'block';
-    poll();
-    timer = setInterval(poll, 2000);
-  }
+  if(saved){ current = saved; rc.style.display='block'; poll(); timer = setInterval(poll, 2000); }
+}catch(e){ console.error('AutoScanner:', e); }
 })();
-
 </script>
-</body></html>"""
+</body></html>'''
 
 @app.get("/", response_class=HTMLResponse)
 async def index(): return INDEX_HTML
@@ -601,7 +549,7 @@ async def index(): return INDEX_HTML
 @app.get("/health")
 async def health(): return {"status": "ok"}
 
-# ========== MOXA LOGIN ==========
+# ===== MOXA LOGIN =====
 @app.post("/start-moxa")
 async def start_moxa(file: UploadFile = File(...), user: str = Form(...), password: str = Form(...)):
     raw = await file.read()
@@ -621,18 +569,16 @@ async def status_moxa(jid: str):
 @app.get("/download-moxa-txt/{jid}")
 async def download_moxa_txt(jid: str):
     job = MOXA_JOBS.get(jid)
-    if not job: raise HTTPException(404, "Job not found")
+    if not job: raise HTTPException(404)
     targets = []
     for r in job.get("results", []):
-        if str(r.get("status", "")).lower() == "success":
-            t = str(r.get("target", "")).strip()
-            if t and "://" not in t and ":" not in t:
-                t = t + ":80"
-            if t:
-                targets.append(t)
+        if str(r.get("status","")).lower() == "success":
+            t = str(r.get("target","")).strip()
+            if t and "://" not in t and ":" not in t: t += ":80"
+            if t: targets.append(t)
     content = "\n".join(targets) + ("\n" if targets else "")
     return StreamingResponse(iter([content]), media_type="text/plain; charset=utf-8",
-                             headers={"Content-Disposition": f'attachment; filename="moxa_success_{jid}.txt"'})
+        headers={"Content-Disposition": f'attachment; filename="moxa_success_{jid}.txt"'})
 
 async def _run_moxa(jid, targets, user, password):
     job = MOXA_JOBS[jid]
@@ -645,8 +591,7 @@ async def _run_moxa(jid, targets, user, password):
                     job["results"].append(res); job["done"] += 1
                     job["success_count"] = sum(1 for r in job["results"] if r.get("status") == "success")
                     _save_moxa()
-            finally:
-                await browser.close()
+            finally: await browser.close()
         job["status"] = "completed"
     except Exception as e:
         job["status"] = "error"; job["error"] = str(e)[:200]
@@ -668,21 +613,18 @@ async def _moxa_login_one(browser, target, user, pw, timeout=15000):
         await page.click('input[name="Submit"]')
         await page.wait_for_load_state("networkidle", timeout=timeout)
         await page.goto(f"{base}/home.asp", wait_until="networkidle", timeout=timeout)
-        content = await page.content()
-        if "toplogo" in content and "InputPassword" not in content:
-            res["status"] = "success"; res["reason"] = "Login Successful"
+        if "toplogo" in (await page.content()) and "InputPassword" not in (await page.content()):
+            res["status"] = "success"; res["reason"] = "Login OK"
             res["cookies"] = json.dumps(await ctx.cookies())
-        else:
-            res["reason"] = "Wrong credentials or blocked"
-    except Exception as e:
-        res["reason"] = str(e)[:100]
+        else: res["reason"] = "Wrong creds"
+    except Exception as e: res["reason"] = str(e)[:100]
     finally:
         if ctx:
             try: await ctx.close()
             except Exception: pass
     return res
 
-# ========== MOXA SMS ==========
+# ===== MOXA SMS =====
 @app.post("/start-moxa-sms")
 async def start_moxa_sms(targets: UploadFile = File(...), phones: UploadFile = File(...), msg_file: UploadFile = File(None), msg_text: str = Form(""), user: str = Form(...), password: str = Form(...), delay: int = Form(10)):
     t_list = [ln.strip() for ln in (await targets.read()).decode("utf-8","ignore").splitlines() if ln.strip() and not ln.startswith("#")]
@@ -690,10 +632,8 @@ async def start_moxa_sms(targets: UploadFile = File(...), phones: UploadFile = F
     messages = []
     if msg_file and msg_file.filename:
         messages = [ln.strip() for ln in (await msg_file.read()).decode("utf-8","ignore").splitlines() if ln.strip()]
-    if not messages and msg_text.strip():
-        messages = [msg_text.strip()]
-    if not t_list or not p_list or not messages:
-        raise HTTPException(400, "Missing data")
+    if not messages and msg_text.strip(): messages = [msg_text.strip()]
+    if not t_list or not p_list or not messages: raise HTTPException(400, "Missing data")
     tasks = []
     for t in t_list:
         for ph in p_list:
@@ -713,11 +653,9 @@ async def status_moxa_sms(jid: str):
 async def stop_moxa_sms(jid: str):
     if jid not in MOXA_SMS_JOBS: raise HTTPException(404)
     job = MOXA_SMS_JOBS[jid]
-    if job.get("status") in ("completed", "error"):
-        return {"ok": False, "message": "Already finished", "done": job.get("done", 0)}
-    job["status"] = "stopped"
-    _save_moxa_sms()
-    return {"ok": True, "done": job.get("done", 0), "total": job.get("total", 0)}
+    if job.get("status") in ("completed","error"): return {"ok": False}
+    job["status"] = "stopped"; _save_moxa_sms()
+    return {"ok": True, "done": job.get("done",0)}
 
 async def _run_moxa_sms(jid, tasks, user, password, delay):
     job = MOXA_SMS_JOBS[jid]
@@ -727,23 +665,17 @@ async def _run_moxa_sms(jid, tasks, user, password, delay):
             browser = await p.chromium.launch(headless=True, args=["--no-sandbox","--disable-dev-shm-usage"])
             try:
                 for target, phone, msg in tasks:
-                    if job.get("status") == "stopped":
-                        stopped = True; break
+                    if job.get("status") == "stopped": stopped = True; break
                     res = await _moxa_send_one(browser, target, user, password, phone, msg)
                     job["results"].append(res); job["done"] += 1
                     job["success_count"] = sum(1 for r in job["results"] if r.get("status") == "success")
                     _save_moxa_sms()
                     for _ in range(max(1, int(delay))):
-                        if job.get("status") == "stopped":
-                            stopped = True; break
+                        if job.get("status") == "stopped": stopped = True; break
                         await asyncio.sleep(1)
                     if stopped: break
-            finally:
-                await browser.close()
-        if stopped or job.get("status") == "stopped":
-            job["status"] = "stopped"
-        else:
-            job["status"] = "completed"
+            finally: await browser.close()
+        job["status"] = "stopped" if stopped else "completed"
     except Exception as e:
         job["status"] = "error"; job["error"] = str(e)[:200]
     _save_moxa_sms()
@@ -765,7 +697,7 @@ async def _moxa_send_one(browser, target, user, pw, phone, msg, timeout=20000):
         await page.wait_for_load_state("networkidle", timeout=timeout)
         await page.goto(f"{base}/manualSMS.asp", wait_until="domcontentloaded", timeout=timeout)
         await page.wait_for_timeout(1000)
-        if "Login.asp" in page.url or "InputPassword" in await page.content():
+        if "Login.asp" in page.url or "InputPassword" in (await page.content()):
             res["reason"] = "Session failed"; return res
         filled = False
         for sel in ['input[name="PhoneNumber"]','input[name="PhoneNo"]','input[name="Phone"]','input[name*="phone" i]','input[type="text"]']:
@@ -789,52 +721,47 @@ async def _moxa_send_one(browser, target, user, pw, phone, msg, timeout=20000):
         nc = await page.content()
         if "success" in nc.lower() or "sent" in nc.lower() or "manualSMS.asp" in page.url:
             res["status"] = "success"; res["reason"] = "SMS Sent"
-        else:
-            res["reason"] = "Unknown response"
-    except Exception as e:
-        res["reason"] = str(e)[:100]
+        else: res["reason"] = "Unknown response"
+    except Exception as e: res["reason"] = str(e)[:100]
     finally:
         if ctx:
             try: await ctx.close()
             except Exception: pass
     return res
 
-# ========== INSPECT SINGLE ==========
+# ===== INSPECT =====
 @app.get("/inspect", response_class=HTMLResponse)
 async def inspect(url: str = ""):
     url = url.strip()
-    if not url.startswith(("http://","https://")):
-        url = "https://" + url
+    if not url.startswith(("http://","https://")): url = "https://" + url
     try:
         async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True, args=["--no-sandbox","--disable-dev-shm-usage","--disable-gpu"])
+            browser = await p.chromium.launch(headless=True, args=["--no-sandbox","--disable-dev-shm-usage"])
             try:
                 ctx = await browser.new_context(ignore_https_errors=True)
                 page = await ctx.new_page()
                 response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
-                await page.wait_for_timeout(3000)
+                await page.wait_for_timeout(2000)
                 title = await page.title()
-                shot = await page.screenshot()
                 server = ""
                 if response:
                     for k, v in (response.headers or {}).items():
                         if k.lower() == "server": server = str(v)[:100]; break
-                return f"<!DOCTYPE html><html dir='rtl'><head><meta charset='utf-8'><style>body{{font-family:system-ui;background:#0f172a;color:#e2e8f0;padding:24px}}img{{max-width:100%;border-radius:8px}}a{{color:#38bdf8}}</style></head><body><h1>Inspect Result</h1><p><b>URL:</b> {url}</p><p><b>Title:</b> {title}</p><p><b>Server:</b> {server or '-'}</p><img src='data:image/png;base64,{base64.b64encode(shot).decode()}'><p><a href='/'>← Back</a></p></body></html>"
-            finally:
-                await browser.close()
+                shot = await page.screenshot()
+                return f"<!DOCTYPE html><html dir='rtl'><head><meta charset='utf-8'><style>body{{font-family:system-ui;background:#0f172a;color:#e2e8f0;padding:24px}}img{{max-width:100%;border-radius:8px}}a{{color:#38bdf8}}</style></head><body><h1>Inspect</h1><p><b>URL:</b> {url}</p><p><b>Title:</b> {title}</p><p><b>Server:</b> {server or '-'}</p><img src='data:image/png;base64,{base64.b64encode(shot).decode()}'><p><a href='/'>← Back</a></p></body></html>"
+            finally: await browser.close()
     except Exception as e:
-        return f"<html><body style='background:#0f172a;color:#f87171;padding:40px;font-family:monospace'><h1>Error</h1><pre>{str(e)[:1000]}</pre><p><a href='/' style='color:#38bdf8'>← Back</a></p></body></html>"
+        return f"<html><body style='background:#0f172a;color:#f87171;padding:40px'><h1>Error</h1><pre>{str(e)[:500]}</pre><p><a href='/' style='color:#38bdf8'>← Back</a></p></body></html>"
 
-# ========== IP RANGE ==========
+# ===== IP RANGE =====
 def _ip_to_int(ip):
     parts = ip.strip().split(".")
     if len(parts) != 4: raise ValueError("Invalid IPv4")
     nums = [int(p) for p in parts]
-    if any(n < 0 or n > 255 for n in nums): raise ValueError("Octet out of range")
+    if any(n < 0 or n > 255 for n in nums): raise ValueError("range")
     return (nums[0]<<24) | (nums[1]<<16) | (nums[2]<<8) | nums[3]
 
-def _int_to_ip(n):
-    return f"{(n>>24)&0xFF}.{(n>>16)&0xFF}.{(n>>8)&0xFF}.{n&0xFF}"
+def _int_to_ip(n): return f"{(n>>24)&0xFF}.{(n>>16)&0xFF}.{(n>>8)&0xFF}.{n&0xFF}"
 
 def _quick_port_check(ip, port, timeout=2):
     try:
@@ -843,24 +770,20 @@ def _quick_port_check(ip, port, timeout=2):
         result = sock.connect_ex((ip, port))
         sock.close()
         return result == 0
-    except Exception:
-        return False
+    except Exception: return False
 
 async def _scan_one_range(browser, jid, ip, port, timeout=10000):
     res = {"ip": ip, "port": port, "server": "", "title": "", "http_status": 0, "status": "failed", "reason": "", "has_screenshot": False}
     alive = await asyncio.to_thread(_quick_port_check, ip, port, 2)
-    if not alive:
-        res["reason"] = "port closed"; return res
+    if not alive: res["reason"] = "port closed"; return res
     ctx = None
     try:
         ctx = await browser.new_context(ignore_https_errors=True, viewport={"width":1280,"height":720})
         page = await ctx.new_page()
         url = f"https://{ip}:{port}" if port == 443 else f"http://{ip}:{port}"
         response = None
-        try:
-            response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
-        except Exception as e:
-            res["reason"] = str(e)[:80]; return res
+        try: response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+        except Exception as e: res["reason"] = str(e)[:80]; return res
         if response:
             res["http_status"] = response.status
             for k, v in (response.headers or {}).items():
@@ -868,14 +791,13 @@ async def _scan_one_range(browser, jid, ip, port, timeout=10000):
         try: res["title"] = (await page.title() or "")[:120]
         except Exception: pass
         try:
-            shot_dir = os.path.join(SHOT_DIR, "range_" + jid)
+            shot_dir = os.path.join(SHOT_DIR, "range_"+jid)
             os.makedirs(shot_dir, exist_ok=True)
-            await page.screenshot(path=os.path.join(shot_dir, f"{ip.replace('.','_')}_{port}.png"), full_page=False)
+            await page.screenshot(path=os.path.join(shot_dir, f"{ip.replace('.','_')}_{port}.png"))
             res["has_screenshot"] = True
         except Exception: pass
         res["status"] = "ok"
-    except Exception as e:
-        res["reason"] = str(e)[:100]
+    except Exception as e: res["reason"] = str(e)[:100]
     finally:
         if ctx:
             try: await ctx.close()
@@ -887,13 +809,10 @@ async def start_range(start_ip: str = Form(...), end_ip: str = Form(""), port: i
     try:
         start = _ip_to_int(start_ip)
         end = _ip_to_int(end_ip) if end_ip.strip() else start + 1000000
-    except Exception as e:
-        raise HTTPException(400, f"Invalid IP: {e}")
+    except Exception as e: raise HTTPException(400, f"Invalid IP: {e}")
     if end < start: raise HTTPException(400, "end < start")
-    if batch_size < 1 or batch_size > 500: raise HTTPException(400, "batch 1-500")
-    if concurrency < 1 or concurrency > 10: raise HTTPException(400, "concurrency 1-10")
     jid = str(uuid.uuid4())[:8]
-    RANGE_JOBS[jid] = {"status":"pending","start_ip":start_ip,"end_ip":end_ip or "(unlimited)","port":port,"batch_size":batch_size,"concurrency":concurrency,"start_int":start,"end_int":end,"next_int":start,"last_ip":None,"processed":0,"batch_number":0,"results":[],"created_at":datetime.utcnow().isoformat()}
+    RANGE_JOBS[jid] = {"status":"pending","start_ip":start_ip,"end_ip":end_ip or "(auto)","port":port,"batch_size":batch_size,"concurrency":concurrency,"start_int":start,"end_int":end,"next_int":start,"last_ip":None,"processed":0,"batch_number":0,"results":[],"created_at":datetime.utcnow().isoformat()}
     _save_range()
     asyncio.create_task(_process_range_batch(jid))
     return {"job_id": jid}
@@ -903,8 +822,7 @@ async def continue_range(jid: str):
     if jid not in RANGE_JOBS: raise HTTPException(404)
     job = RANGE_JOBS[jid]
     if job["next_int"] > job["end_int"]: raise HTTPException(400, "Complete")
-    job["status"] = "pending"
-    _save_range()
+    job["status"] = "pending"; _save_range()
     asyncio.create_task(_process_range_batch(jid))
     return {"ok": True}
 
@@ -915,7 +833,7 @@ async def status_range(jid: str):
 
 @app.get("/range-screenshot/{jid}/{ip}/{port}")
 async def range_screenshot(jid: str, ip: str, port: int):
-    path = os.path.join(SHOT_DIR, "range_" + jid, f"{ip.replace('.','_')}_{port}.png")
+    path = os.path.join(SHOT_DIR, "range_"+jid, f"{ip.replace('.','_')}_{port}.png")
     if not os.path.exists(path): raise HTTPException(404)
     return FileResponse(path, media_type="image/png")
 
@@ -929,7 +847,7 @@ async def download_range(jid: str):
         w.writerow([r.get("ip",""), r.get("port",""), r.get("server",""), r.get("title",""), r.get("http_status",""), r.get("status",""), r.get("reason","")])
     buf.seek(0)
     return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
-                             headers={"Content-Disposition": f'attachment; filename="range_{jid}.csv"'})
+        headers={"Content-Disposition": f'attachment; filename="range_{jid}.csv"'})
 
 async def _process_range_batch(jid):
     job = RANGE_JOBS[jid]
@@ -940,305 +858,127 @@ async def _process_range_batch(jid):
     _save_range()
     sem = asyncio.Semaphore(job.get("concurrency", 3))
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True, args=["--no-sandbox","--disable-dev-shm-usage","--disable-gpu"])
+        browser = await p.chromium.launch(headless=True, args=["--no-sandbox","--disable-dev-shm-usage"])
         async def one(i):
             async with sem:
                 ip = _int_to_ip(i)
-                try:
-                    res = await _scan_one_range(browser, jid, ip, job["port"])
-                except Exception as e:
-                    res = {"ip": ip, "port": job["port"], "server": "", "title": "", "http_status": 0, "status": "failed", "reason": str(e)[:80], "has_screenshot": False}
-                job["results"].append(res)
-                job["processed"] += 1
-                job["last_ip"] = ip
-                job["next_int"] = i + 1
+                try: res = await _scan_one_range(browser, jid, ip, job["port"])
+                except Exception as e: res = {"ip":ip,"port":job["port"],"server":"","title":"","http_status":0,"status":"failed","reason":str(e)[:80],"has_screenshot":False}
+                job["results"].append(res); job["processed"] += 1
+                job["last_ip"] = ip; job["next_int"] = i + 1
                 _save_range()
-        try:
-            await asyncio.gather(*[one(i) for i in range(batch_start, batch_end + 1)])
-        finally:
-            await browser.close()
+        try: await asyncio.gather(*[one(i) for i in range(batch_start, batch_end+1)])
+        finally: await browser.close()
     job["status"] = "completed" if job["next_int"] > job["end_int"] else "paused"
     _save_range()
 
-# ========== URL QUEUE ==========
-@app.post("/start-url-queue")
-async def start_url_queue(file: UploadFile = File(...), timeout: int = Form(15000)):
+# ===== AUTO ROUTER SCANNER =====
+@app.post("/scan-all-urls")
+async def scan_all_urls(file: UploadFile = File(...), timeout: int = Form(10000), concurrency: int = Form(3)):
     raw = await file.read()
     urls = [ln.strip() for ln in raw.decode("utf-8","ignore").splitlines() if ln.strip() and not ln.startswith("#")]
     if not urls: raise HTTPException(400, "Empty file")
     cleaned = []
     for u in urls:
-        if not u.startswith(("http://","https://")):
-            u = "http://" + u
+        if not u.startswith(("http://","https://")): u = "http://" + u
         cleaned.append(u)
     jid = str(uuid.uuid4())[:8]
-    URL_QUEUE_JOBS[jid] = {"status":"ready","urls":cleaned,"next_index":0,"total":len(cleaned),"results":[],"timeout":max(5000,min(timeout,60000)),"created_at":datetime.utcnow().isoformat()}
-    _save_url_queue()
-    return {"job_id": jid, "total": len(cleaned)}
-
-@app.post("/next-url/{jid}")
-async def next_url(jid: str, count: int = 1):
-    if jid not in URL_QUEUE_JOBS: raise HTTPException(404)
-    job = URL_QUEUE_JOBS[jid]
-    if job["next_index"] >= job["total"]:
-        return {"done": True, "results": [], "processed": job["next_index"], "total": job["total"]}
-    count = max(1, min(count, 50))
-    timeout = job.get("timeout", 15000)
-    start_idx = job["next_index"]
-    end_idx = min(start_idx + count, job["total"])
-    urls_with_idx = [(i, job["urls"][i]) for i in range(start_idx, end_idx)]
-    job["status"] = "processing"
-    _save_url_queue()
-    try:
-        results = await _process_urls_batch(jid, urls_with_idx, timeout)
-    except Exception as e:
-        results = [{"index": i, "url": u, "server": "", "title": "", "http_status": 0, "status": "failed", "reason": str(e)[:120], "has_screenshot": False} for i, u in urls_with_idx]
-    job["results"].extend(results)
-    job["next_index"] = end_idx
-    done = job["next_index"] >= job["total"]
-    job["status"] = "completed" if done else "ready"
-    _save_url_queue()
-    return {"done": done, "results": results, "processed": job["next_index"], "total": job["total"]}
-
-@app.get("/status-url-queue/{jid}")
-async def status_url_queue(jid: str):
-    if jid not in URL_QUEUE_JOBS: raise HTTPException(404)
-    job = URL_QUEUE_JOBS[jid]
-    return {"job_id": jid, "status": job["status"], "processed": job["next_index"], "total": job["total"], "results": job["results"][-50:], "router_count": sum(1 for r in job["results"] if r.get("is_router"))}
-
-@app.get("/url-screenshot/{jid}/{idx}")
-async def url_screenshot(jid: str, idx: int):
-    path = os.path.join(SHOT_DIR, "urlq_" + jid, f"{idx:05d}.png")
-    if not os.path.exists(path): raise HTTPException(404)
-    return FileResponse(path, media_type="image/png")
-
-@app.get("/download-url-queue/{jid}")
-async def download_url_queue(jid: str):
-    if jid not in URL_QUEUE_JOBS: raise HTTPException(404)
-    job = URL_QUEUE_JOBS[jid]
-    buf = io.StringIO(); w = csv.writer(buf)
-    w.writerow(["#","URL","Server","Title","HTTP_Status","Status","IsRouter","Score","Keywords","Reason"])
-    for i, r in enumerate(job["results"], 1):
-        w.writerow([i, r.get("url",""), r.get("server",""), r.get("title",""),
-                    r.get("http_status",""), r.get("status",""),
-                    "YES" if r.get("is_router") else "no",
-                    r.get("score", 0),
-                    ",".join(r.get("matched_keywords", [])),
-                    r.get("reason","")])
-    buf.seek(0)
-    return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
-                             headers={"Content-Disposition": f'attachment; filename="url_queue_{jid}.csv"'})
-
-async def _process_urls_batch(jid, urls_with_idx, timeout):
-    results = []
-    try:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True, args=["--no-sandbox","--disable-dev-shm-usage","--disable-gpu"])
-            try:
-                for idx, url in urls_with_idx:
-                    res = {"index": idx, "url": url, "server": "", "title": "", "http_status": 0,
-                           "status": "failed", "reason": "", "is_router": False, "score": 0, "matched_keywords": []}
-                    ctx = None
-                    try:
-                        ctx = await browser.new_context(ignore_https_errors=True, viewport={"width":1280,"height":720})
-                        page = await ctx.new_page()
-                        response = None
-                        try:
-                            response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
-                        except Exception as e:
-                            res["reason"] = str(e)[:120]
-                        else:
-                            if response:
-                                res["http_status"] = response.status
-                                for k, v in (response.headers or {}).items():
-                                    if k.lower() == "server":
-                                        res["server"] = str(v)[:100]
-                                        break
-                            try:
-                                tv = await page.title() or ""
-                                res["title"] = tv[:200]
-                            except Exception:
-                                tv = ""
-                            try:
-                                bt = await page.evaluate("() => document.body ? document.body.innerText : ''")
-                            except Exception:
-                                bt = ""
-                            combined = (tv + " " + (bt or "")).lower()
-                            score = 0
-                            matched = []
-                            for kw, weight in ROUTER_KEYWORDS.items():
-                                if kw in combined:
-                                    score += weight
-                                    matched.append(kw)
-                            res["is_router"] = score >= ROUTER_THRESHOLD
-                            res["score"] = score
-                            res["matched_keywords"] = matched
-                            res["status"] = "ok"
-                    except Exception as e:
-                        res["reason"] = str(e)[:120]
-                    finally:
-                        if ctx:
-                            try: await ctx.close()
-                            except Exception: pass
-                    results.append(res)
-            finally:
-                await browser.close()
-    except Exception as e:
-        done_idx = set(r["index"] for r in results)
-        for idx, url in urls_with_idx:
-            if idx not in done_idx:
-                results.append({"index": idx, "url": url, "server": "", "title": "", "http_status": 0,
-                                "status": "failed", "reason": str(e)[:120], "is_router": False,
-                                "score": 0, "matched_keywords": []})
-    return results
-
-
-
-
-# ========== AUTO ROUTER SCANNER ==========
-ROUTER_JOBS = _load(os.path.join(BASE_TMP, "router_jobs.json"))
-def _save_router_jobs(): _save(os.path.join(BASE_TMP, "router_jobs.json"), ROUTER_JOBS)
-
-for _jid, _job in list(ROUTER_JOBS.items()):
-    if _job.get("status") == "running":
-        _job["status"] = "stopped"
-        _job["error"] = "interrupted by restart"
-_save_router_jobs()
-
-async def _scan_one_url_auto(browser, idx, url, timeout):
-    res = {"index": idx, "url": url, "server": "", "title": "", "http_status": 0, "status": "failed", "reason": "", "is_router": False, "score": 0, "matched_keywords": []}
-    ctx = None
-    try:
-        ctx = await browser.new_context(ignore_https_errors=True, viewport={"width": 1280, "height": 720})
-        page = await ctx.new_page()
-        response = None
-        try:
-            response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
-        except Exception as e:
-            res["reason"] = str(e)[:120]
-            return res
-        if response:
-            res["http_status"] = response.status
-            for k, v in (response.headers or {}).items():
-                if k.lower() == "server":
-                    res["server"] = str(v)[:100]
-                    break
-        try:
-            tv = await page.title() or ""
-            res["title"] = tv[:200]
-        except Exception:
-            tv = ""
-        try:
-            bt = await page.evaluate("() => document.body ? document.body.innerText : ''")
-        except Exception:
-            bt = ""
-        combined = (tv + " " + (bt or "")).lower()
-        score = 0
-        matched = []
-        for kw, weight in ROUTER_KEYWORDS.items():
-            if kw in combined:
-                score += weight
-                matched.append(kw)
-        res["is_router"] = score >= ROUTER_THRESHOLD
-        res["score"] = score
-        res["matched_keywords"] = matched
-        res["status"] = "ok"
-    except Exception as e:
-        res["reason"] = str(e)[:120]
-    finally:
-        if ctx:
-            try: await ctx.close()
-            except Exception: pass
-    return res
-
-@app.post("/scan-all-urls")
-async def scan_all_urls(file: UploadFile = File(...), timeout: int = Form(10000), concurrency: int = Form(3)):
-    raw = await file.read()
-    urls = [ln.strip() for ln in raw.decode("utf-8","ignore").splitlines() if ln.strip() and not ln.startswith("#")]
-    if not urls:
-        raise HTTPException(400, "Empty file")
-    cleaned = []
-    for u in urls:
-        if not u.startswith(("http://","https://")):
-            u = "http://" + u
-        cleaned.append(u)
-    jid = str(uuid.uuid4())[:8]
-    ROUTER_JOBS[jid] = {"status": "running", "total": len(cleaned), "done": 0, "router_count": 0, "routers": [], "results": [], "timeout": max(3000, min(timeout, 60000)), "concurrency": max(1, min(concurrency, 5)), "started_at": datetime.utcnow().isoformat()}
-    _save_router_jobs()
+    ROUTER_JOBS[jid] = {"status":"running","total":len(cleaned),"done":0,"router_count":0,"routers":[],"results":[],"timeout":max(3000,min(timeout,60000)),"concurrency":max(1,min(concurrency,5)),"started_at":datetime.utcnow().isoformat()}
+    _save_router()
     asyncio.create_task(_run_scan_all(jid, cleaned))
     return {"job_id": jid, "total": len(cleaned)}
 
 @app.get("/status-scan-all/{jid}")
 async def status_scan_all(jid: str):
-    if jid not in ROUTER_JOBS:
-        raise HTTPException(404)
+    if jid not in ROUTER_JOBS: raise HTTPException(404)
     job = ROUTER_JOBS[jid]
-    return {"status": job["status"], "total": job["total"], "done": job["done"], "router_count": job["router_count"], "routers": job["routers"], "results": job["results"][-100:]}
+    return {"status":job["status"],"total":job["total"],"done":job["done"],"router_count":job["router_count"],"routers":job["routers"],"results":job["results"][-100:]}
 
 @app.post("/stop-scan-all/{jid}")
 async def stop_scan_all(jid: str):
-    if jid not in ROUTER_JOBS:
-        raise HTTPException(404)
+    if jid not in ROUTER_JOBS: raise HTTPException(404)
     job = ROUTER_JOBS[jid]
-    if job["status"] in ("completed", "error"):
-        return {"ok": False, "message": "Already finished"}
-    job["status"] = "stopped"
-    _save_router_jobs()
+    if job["status"] in ("completed","error"): return {"ok": False}
+    job["status"] = "stopped"; _save_router()
     return {"ok": True, "done": job["done"], "router_count": job["router_count"]}
 
 @app.get("/download-routers/{jid}")
 async def download_routers(jid: str):
-    if jid not in ROUTER_JOBS:
-        raise HTTPException(404)
+    if jid not in ROUTER_JOBS: raise HTTPException(404)
     job = ROUTER_JOBS[jid]
     routers = job.get("routers", [])
-    if not routers:
-        raise HTTPException(400, "No routers found")
+    if not routers: raise HTTPException(400, "No routers found")
     content = "\n".join(routers) + "\n"
-    return StreamingResponse(iter([content]), media_type="text/plain; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="routers_{jid}.txt"'})
+    return StreamingResponse(iter([content]), media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="routers_{jid}.txt"'})
 
 async def _run_scan_all(jid, urls):
     job = ROUTER_JOBS[jid]
     timeout = job["timeout"]
-    conc = job["concurrency"]
-    sem = asyncio.Semaphore(conc)
+    sem = asyncio.Semaphore(job["concurrency"])
     try:
         async with async_playwright() as p:
             try:
                 browser = await p.chromium.launch(headless=True, args=["--no-sandbox","--disable-dev-shm-usage","--disable-gpu"])
             except Exception as e:
-                job["status"] = "error"
-                job["error"] = f"Browser launch failed: {str(e)[:150]}"
-                _save_router_jobs()
-                return
+                job["status"] = "error"; job["error"] = f"launch: {str(e)[:150]}"; _save_router(); return
             try:
                 async def one(idx, url):
                     async with sem:
-                        if job["status"] == "stopped":
-                            return
+                        if job["status"] == "stopped": return
                         try:
                             res = await _scan_one_url_auto(browser, idx, url, timeout)
                         except Exception as e:
-                            res = {"index": idx, "url": url, "server": "", "title": "", "http_status": 0, "status": "failed", "reason": str(e)[:120], "is_router": False, "score": 0, "matched_keywords": []}
-                        job["results"].append(res)
-                        job["done"] += 1
+                            res = {"index":idx,"url":url,"server":"","title":"","http_status":0,"status":"failed","reason":str(e)[:120],"is_router":False,"score":0,"matched_keywords":[]}
+                        job["results"].append(res); job["done"] += 1
                         if res.get("is_router"):
-                            job["router_count"] += 1
-                            job["routers"].append(url)
-                        _save_router_jobs()
+                            job["router_count"] += 1; job["routers"].append(url)
+                        _save_router()
                 batch_size = 20
                 for i in range(0, len(urls), batch_size):
-                    if job["status"] == "stopped":
-                        break
+                    if job["status"] == "stopped": break
                     batch = urls[i:i+batch_size]
                     await asyncio.gather(*[one(i+j, u) for j, u in enumerate(batch)])
-            finally:
-                await browser.close()
+            finally: await browser.close()
         job["status"] = "stopped" if job["status"] == "stopped" else "completed"
     except Exception as e:
-        job["status"] = "error"
-        job["error"] = str(e)[:200]
-    _save_router_jobs()
+        job["status"] = "error"; job["error"] = str(e)[:200]
+    _save_router()
+
+async def _scan_one_url_auto(browser, idx, url, timeout):
+    res = {"index":idx,"url":url,"server":"","title":"","http_status":0,"status":"failed","reason":"","is_router":False,"score":0,"matched_keywords":[]}
+    ctx = None
+    try:
+        ctx = await browser.new_context(ignore_https_errors=True, viewport={"width":1280,"height":720})
+        page = await ctx.new_page()
+        response = None
+        try: response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+        except Exception as e: res["reason"] = str(e)[:120]; return res
+        if response:
+            res["http_status"] = response.status
+            for k, v in (response.headers or {}).items():
+                if k.lower() == "server": res["server"] = str(v)[:100]; break
+        try:
+            tv = await page.title() or ""
+            res["title"] = tv[:200]
+        except Exception: tv = ""
+        try:
+            bt = await page.evaluate("() => document.body ? document.body.innerText : ''")
+        except Exception: bt = ""
+        combined = (tv + " " + (bt or "")).lower()
+        score = 0; matched = []
+        for kw, weight in ROUTER_KEYWORDS.items():
+            if kw in combined: score += weight; matched.append(kw)
+        res["is_router"] = score >= ROUTER_THRESHOLD
+        res["score"] = score
+        res["matched_keywords"] = matched
+        res["status"] = "ok"
+    except Exception as e: res["reason"] = str(e)[:120]
+    finally:
+        if ctx:
+            try: await ctx.close()
+            except Exception: pass
+    return res
 
 if __name__ == "__main__":
     import uvicorn
