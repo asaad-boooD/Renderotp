@@ -191,7 +191,7 @@ td{padding:10px;border-bottom:1px solid rgba(255,255,255,.08)}
 <div class="sub-tabs">
 <button class="sub-tab-btn active" onclick="switchSub('insp-single',this,'insp')">🔍 Single</button>
 <button class="sub-tab-btn" onclick="switchSub('insp-range',this,'insp')">📡 IP Range</button>
-<button class="sub-tab-btn" onclick="switchSub('insp-queue',this,'insp')">📸 URL Queue</button>
+<button class="sub-tab-btn" onclick="switchSub('insp-queue',this,'insp')">🎯 Auto Scanner</button>
 </div>
 
 <div id="insp-single" data-subcontent="insp" style="display:block">
@@ -235,23 +235,39 @@ td{padding:10px;border-bottom:1px solid rgba(255,255,255,.08)}
 </div>
 
 <div id="insp-queue" data-subcontent="insp" style="display:none">
-<h2>📸 URL Queue — Step by Step</h2>
-<form id="urlQueueForm">
-<label>URLs file (one per line):</label>
-<input type="file" id="urlQueueFile" accept=".txt" required>
-<div class="grid-2">
-<div><label>URLs per click:</label><input type="number" id="urlQueueCount" value="1" min="1" max="50" required></div>
-<div><label>Timeout (ms):</label><input type="number" id="urlQueueTimeout" value="15000" min="5000" max="60000" required></div>
+<h2>🎯 Auto Router Scanner</h2>
+<p style="color:#9ca3af;font-size:13px;margin-bottom:15px;">ارفع الملف — سيبدأ الفحص التلقائي لكل الروابط، يحفظ الراوترات (SIM/4G/3G)، ويعرض ملخصاً مع زر تحميل.</p>
+<form id="scanAllForm">
+<label>ملف الروابط (سطر لكل رابط):</label>
+<input type="file" id="scanAllFile" accept=".txt" required>
+<div class="grid-3">
+<div><label>Timeout (ms):</label><input type="number" id="scanAllTimeout" value="10000" min="3000" max="60000" required></div>
+<div><label>Concurrent:</label><input type="number" id="scanAllConc" value="3" min="1" max="5" required></div>
+<div style="display:flex;align-items:flex-end;padding-bottom:16px;"><button type="submit" id="scanAllBtn" class="btn btn-green" style="margin:0">🚀 Scan All</button></div>
 </div>
-<button type="submit" id="urlQueueBtn" class="btn btn-blue">📤 Upload</button>
 </form>
-<div class="status-box" id="urlQueueStatus"></div>
-<div id="urlQueueResults" style="display:none">
-<div class="progress-wrap"><div class="progress-bar purple" id="urlQueueProgressBar" style="width:0%"></div></div>
-<p id="urlQueueProgress" style="font-size:13px;color:#9ca3af;margin:8px 0">0 / 0</p>
-<button type="button" id="urlQueueNextBtn" class="btn btn-purple" style="display:none;margin-bottom:15px">➡️ Next URL</button>
-<a id="urlQueueDownloadLink" class="download-link" href="#" style="display:none;margin-bottom:15px">📥 Download CSV</a>
-<div id="urlQueueResultsList"></div>
+<div style="margin-top:10px;"><button type="button" id="scanAllStopBtn" class="btn btn-red" style="display:none">⏹ Stop</button></div>
+<div class="status-box" id="scanAllStatus"></div>
+<div id="scanAllResults" style="display:none">
+<div class="progress-wrap"><div class="progress-bar" id="scanAllProgressBar" style="width:0%"></div></div>
+<p id="scanAllProgressText" style="font-size:13px;color:#9ca3af;margin:8px 0"></p>
+<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:15px">
+<span class="badge badge-success" id="scanAllRouterBadge">🎯 Routers: 0</span>
+<span class="badge badge-fail" id="scanAllFailBadge">❌ Failed: 0</span>
+<span class="badge" style="background:rgba(255,255,255,.1);color:#9ca3af" id="scanAllDoneBadge">✅ Done: 0</span>
+</div>
+<div id="scanAllSuccessBanner" style="display:none;padding:20px;background:rgba(16,185,129,.15);border:2px solid #10b981;border-radius:12px;text-align:center;margin-bottom:15px">
+<div style="font-size:20px;font-weight:700;color:#10b981;margin-bottom:8px">🎉 Success!</div>
+<div id="scanAllSuccessText" style="color:#e2e8f0;margin-bottom:12px"></div>
+<a id="scanAllDownloadBtn" class="download-link" href="#">📥 Download Router URLs (TXT)</a>
+</div>
+<h3 style="color:#9ca3af;font-size:14px;margin:15px 0 8px">🎯 Routers Found:</h3>
+<div id="scanAllRouterList" style="background:rgba(0,0,0,.3);padding:12px;border-radius:10px;font-family:monospace;font-size:12px;max-height:250px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;direction:ltr;text-align:left">(none yet)</div>
+<h3 style="color:#9ca3af;font-size:14px;margin:15px 0 8px">📋 Recent Results (last 100):</h3>
+<div class="table-container"><table>
+<thead><tr><th>#</th><th>URL</th><th>Title</th><th>Type</th><th>Score</th></tr></thead>
+<tbody id="scanAllTableBody"></tbody>
+</table></div>
 </div>
 </div>
 </div>
@@ -458,116 +474,124 @@ function switchSub(id,btn,prefix){
   if(saved){ current = saved; rc.style.display='block'; pollRange(); timer = setInterval(pollRange, 2000); }
 })();
 
-// ===== URL QUEUE =====
+// ===== AUTO SCANNER =====
 (function(){
-  var form = document.getElementById('urlQueueForm');
+  var form = document.getElementById('scanAllForm');
   if(!form) return;
-  var uploadBtn = document.getElementById('urlQueueBtn');
-  var nextBtn = document.getElementById('urlQueueNextBtn');
-  var statusEl = document.getElementById('urlQueueStatus');
-  var resultsEl = document.getElementById('urlQueueResults');
-  var listEl = document.getElementById('urlQueueResultsList');
-  var progressText = document.getElementById('urlQueueProgress');
-  var progressBar = document.getElementById('urlQueueProgressBar');
-  var downloadLink = document.getElementById('urlQueueDownloadLink');
-  var current = null;
+  var btn = document.getElementById('scanAllBtn');
+  var stopBtn = document.getElementById('scanAllStopBtn');
+  var st = document.getElementById('scanAllStatus');
+  var rc = document.getElementById('scanAllResults');
+  var timer = null, current = null;
+
   function esc(s){
     if(!s) return '';
     return String(s).replace(/[&<>"']/g, function(c){
       return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
     });
   }
-  function updateProgress(done, total, routerCount){
-    var txt = done + ' / ' + total + ' processed';
-    if(typeof routerCount === 'number') txt += ' | 🎯 ' + routerCount + ' routers';
-    progressText.textContent = txt;
-    var pct = total ? Math.round(done / total * 100) : 0;
-    progressBar.style.width = pct + '%';
-  }
-  function showResult(x){
-    var isRouter = x.is_router;
-    var isFail = x.status !== 'ok';
-    var borderColor = isFail ? '#ef4444' : (isRouter ? '#10b981' : '#64748b');
-    var badgeHtml;
-    if(isFail) badgeHtml = '<span class="badge badge-fail">❌ FAIL</span>';
-    else if(isRouter) badgeHtml = '<span class="badge badge-success">✅ ROUTER</span>';
-    else badgeHtml = '<span class="badge badge-normal">⚪ NORMAL</span>';
-    var html = '<div style="background:rgba(0,0,0,0.3);padding:15px;border-radius:10px;margin-bottom:12px;border-right:4px solid ' + borderColor + '">';
-    html += '<div style="font-weight:700;color:#38bdf8;margin-bottom:8px;word-break:break-all">#' + (x.index + 1) + ' — ' + esc(x.url) + '</div>';
-    html += '<div style="display:flex;flex-wrap:wrap;gap:12px;font-size:12px;color:#9ca3af;margin-bottom:8px">';
-    if(x.server) html += '<span>Server: <b style="color:#34d399">' + esc(x.server) + '</b></span>';
-    if(x.http_status) html += '<span>HTTP: <b>' + x.http_status + '</b></span>';
-    html += '<span>' + badgeHtml + '</span>';
-    if(x.score) html += '<span>Score: <b>' + x.score + '</b></span>';
-    html += '</div>';
-    if(x.title) html += '<div style="font-size:12px;color:#9ca3af;margin-bottom:8px">Title: ' + esc(x.title) + '</div>';
-    if(x.matched_keywords && x.matched_keywords.length){
-      html += '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">';
-      x.matched_keywords.forEach(function(kw){
-        html += '<span style="background:rgba(139,92,246,0.3);color:#a78bfa;padding:3px 8px;border-radius:12px;font-size:11px">' + esc(kw) + '</span>';
-      });
-      html += '</div>';
-    }
-    if(x.reason) html += '<div style="font-size:11px;color:#f87171;margin-top:6px">' + esc(x.reason) + '</div>';
-    html += '</div>';
-    listEl.insertAdjacentHTML('afterbegin', html);
-  }
+
+  stopBtn.addEventListener('click', async function(){
+    if(!current) return;
+    if(!confirm('Stop scanning?')) return;
+    try{
+      await fetch('/stop-scan-all/' + current, {method:'POST'});
+      st.textContent = 'Stopping...';
+    }catch(e){ console.error(e); }
+  });
+
   form.addEventListener('submit', async function(e){
     e.preventDefault();
-    uploadBtn.disabled = true;
-    statusEl.style.display = 'block';
-    statusEl.textContent = 'Uploading...';
+    btn.disabled = true;
+    btn.textContent = '⏳ Uploading...';
+    st.style.display = 'block';
+    st.textContent = 'Uploading...';
     var fd = new FormData();
-    fd.append('file', document.getElementById('urlQueueFile').files[0]);
-    fd.append('timeout', document.getElementById('urlQueueTimeout').value);
+    fd.append('file', document.getElementById('scanAllFile').files[0]);
+    fd.append('timeout', document.getElementById('scanAllTimeout').value);
+    fd.append('concurrency', document.getElementById('scanAllConc').value);
     try{
-      var r = await fetch('/start-url-queue', {method:'POST', body:fd});
+      var r = await fetch('/scan-all-urls', {method:'POST', body:fd});
       var d = await r.json();
       if(!r.ok) throw new Error(d.detail || 'Error');
       current = d.job_id;
-      localStorage.setItem('urlQueueJob', d.job_id);
-      statusEl.textContent = 'Ready — ' + d.total + ' URLs. Click Next to start.';
-      resultsEl.style.display = 'block';
-      nextBtn.style.display = 'block';
-      nextBtn.disabled = false;
-      nextBtn.textContent = '➡️ Next URL';
-      listEl.innerHTML = '';
-      downloadLink.style.display = 'none';
-      updateProgress(0, d.total);
-    }catch(err){ statusEl.textContent = 'Error: ' + err.message; }
-    uploadBtn.disabled = false;
+      localStorage.setItem('scanAllJob', d.job_id);
+      st.textContent = 'Scanning ' + d.total + ' URLs...';
+      rc.style.display = 'block';
+      stopBtn.style.display = 'block';
+      btn.textContent = '⏳ Scanning...';
+      document.getElementById('scanAllSuccessBanner').style.display = 'none';
+      document.getElementById('scanAllRouterList').textContent = '(none yet)';
+      if(timer) clearInterval(timer);
+      timer = setInterval(poll, 2000);
+      poll();
+    }catch(err){
+      st.textContent = 'Error: ' + err.message;
+      btn.disabled = false;
+      btn.textContent = '🚀 Scan All';
+    }
   });
-  nextBtn.addEventListener('click', async function(){
+
+  async function poll(){
     if(!current) return;
-    nextBtn.disabled = true;
-    nextBtn.textContent = '⏳ Processing...';
-    var count = parseInt(document.getElementById('urlQueueCount').value || '1');
     try{
-      listEl.innerHTML = '';
-      var r = await fetch('/next-url/' + current + '?count=' + count, {method:'POST'});
+      var r = await fetch('/status-scan-all/' + current);
       var d = await r.json();
-      if(d.results && d.results.length){ d.results.forEach(showResult); }
-      updateProgress(d.processed, d.total, d.router_count);
-      if(d.processed > 0){ downloadLink.style.display = 'inline-block'; downloadLink.href = '/download-url-queue/' + current; }
-      if(d.done){ nextBtn.textContent = '✅ All Done'; nextBtn.disabled = true; }
-      else { nextBtn.textContent = '➡️ Next URL'; nextBtn.disabled = false; }
-    }catch(err){ nextBtn.textContent = '❌ Error — Retry'; nextBtn.disabled = false; console.error(err); }
-  });
-  var saved = localStorage.getItem('urlQueueJob');
+      if(d.detail){ clearInterval(timer); return; }
+      var pct = d.total ? Math.round(d.done/d.total*100) : 0;
+      document.getElementById('scanAllProgressBar').style.width = pct + '%';
+      document.getElementById('scanAllProgressText').textContent = d.done + ' / ' + d.total + ' (' + pct + '%) - ' + d.status;
+      var routers = d.routers || [];
+      var results = d.results || [];
+      document.getElementById('scanAllRouterBadge').textContent = '🎯 Routers: ' + routers.length;
+      var failCount = 0;
+      results.forEach(function(x){ if(x.status !== 'ok') failCount++; });
+      document.getElementById('scanAllFailBadge').textContent = '❌ Failed: ' + failCount;
+      document.getElementById('scanAllDoneBadge').textContent = '✅ Done: ' + d.done;
+      if(routers.length > 0){
+        document.getElementById('scanAllRouterList').textContent = routers.join('\n');
+      }
+      var html = '';
+      results.slice().reverse().forEach(function(x, i){
+        var badge = x.is_router 
+          ? '<span class="badge badge-success">✅ ROUTER</span>'
+          : (x.status === 'ok' ? '<span class="badge badge-normal">⚪ NORMAL</span>' : '<span class="badge badge-fail">❌ FAIL</span>');
+        var title = esc(x.title || '-');
+        if(title.length > 40) title = title.substring(0,40) + '...';
+        html += '<tr><td>' + (x.index + 1) + '</td>'
+              + '<td dir="ltr" style="max-width:180px;overflow:hidden;text-overflow:ellipsis">' + esc(x.url) + '</td>'
+              + '<td dir="ltr" style="max-width:150px;overflow:hidden;text-overflow:ellipsis;font-size:11px">' + title + '</td>'
+              + '<td>' + badge + '</td>'
+              + '<td>' + (x.score||0) + '</td></tr>';
+      });
+      document.getElementById('scanAllTableBody').innerHTML = html;
+      stopBtn.style.display = (d.status === 'running') ? 'block' : 'none';
+      if(d.status === 'completed' || d.status === 'stopped' || d.status === 'error'){
+        clearInterval(timer);
+        btn.disabled = false;
+        btn.textContent = '🚀 Scan All';
+        stopBtn.style.display = 'none';
+        if(routers.length > 0){
+          document.getElementById('scanAllSuccessBanner').style.display = 'block';
+          document.getElementById('scanAllSuccessText').textContent = '🎯 ' + routers.length + ' router(s) found out of ' + d.total + ' URLs';
+          var dl = document.getElementById('scanAllDownloadBtn');
+          dl.href = '/download-routers/' + current;
+        } else {
+          st.textContent = 'Done - 0 routers found';
+        }
+      }
+    }catch(e){ console.error(e); }
+  }
+
+  var saved = localStorage.getItem('scanAllJob');
   if(saved){
     current = saved;
-    resultsEl.style.display = 'block';
-    fetch('/status-url-queue/' + saved).then(function(r){ return r.json(); }).then(function(d){
-      if(d.detail) return;
-      updateProgress(d.processed, d.total, d.router_count);
-      if(d.results && d.results.length){ showResult(d.results[d.results.length - 1]); }
-      if(d.processed > 0){ downloadLink.style.display = 'inline-block'; downloadLink.href = '/download-url-queue/' + current; }
-      nextBtn.style.display = 'block';
-      if(d.processed >= d.total){ nextBtn.textContent = '✅ All Done'; nextBtn.disabled = true; }
-      else { nextBtn.disabled = false; nextBtn.textContent = '➡️ Next URL'; }
-    }).catch(function(){});
+    rc.style.display = 'block';
+    poll();
+    timer = setInterval(poll, 2000);
   }
 })();
+
 </script>
 </body></html>"""
 
@@ -1068,6 +1092,153 @@ async def _process_urls_batch(jid, urls_with_idx, timeout):
                                 "score": 0, "matched_keywords": []})
     return results
 
+
+
+
+# ========== AUTO ROUTER SCANNER ==========
+ROUTER_JOBS = _load(os.path.join(BASE_TMP, "router_jobs.json"))
+def _save_router_jobs(): _save(os.path.join(BASE_TMP, "router_jobs.json"), ROUTER_JOBS)
+
+for _jid, _job in list(ROUTER_JOBS.items()):
+    if _job.get("status") == "running":
+        _job["status"] = "stopped"
+        _job["error"] = "interrupted by restart"
+_save_router_jobs()
+
+async def _scan_one_url_auto(browser, idx, url, timeout):
+    res = {"index": idx, "url": url, "server": "", "title": "", "http_status": 0, "status": "failed", "reason": "", "is_router": False, "score": 0, "matched_keywords": []}
+    ctx = None
+    try:
+        ctx = await browser.new_context(ignore_https_errors=True, viewport={"width": 1280, "height": 720})
+        page = await ctx.new_page()
+        response = None
+        try:
+            response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+        except Exception as e:
+            res["reason"] = str(e)[:120]
+            return res
+        if response:
+            res["http_status"] = response.status
+            for k, v in (response.headers or {}).items():
+                if k.lower() == "server":
+                    res["server"] = str(v)[:100]
+                    break
+        try:
+            tv = await page.title() or ""
+            res["title"] = tv[:200]
+        except Exception:
+            tv = ""
+        try:
+            bt = await page.evaluate("() => document.body ? document.body.innerText : ''")
+        except Exception:
+            bt = ""
+        combined = (tv + " " + (bt or "")).lower()
+        score = 0
+        matched = []
+        for kw, weight in ROUTER_KEYWORDS.items():
+            if kw in combined:
+                score += weight
+                matched.append(kw)
+        res["is_router"] = score >= ROUTER_THRESHOLD
+        res["score"] = score
+        res["matched_keywords"] = matched
+        res["status"] = "ok"
+    except Exception as e:
+        res["reason"] = str(e)[:120]
+    finally:
+        if ctx:
+            try: await ctx.close()
+            except Exception: pass
+    return res
+
+@app.post("/scan-all-urls")
+async def scan_all_urls(file: UploadFile = File(...), timeout: int = Form(10000), concurrency: int = Form(3)):
+    raw = await file.read()
+    urls = [ln.strip() for ln in raw.decode("utf-8","ignore").splitlines() if ln.strip() and not ln.startswith("#")]
+    if not urls:
+        raise HTTPException(400, "Empty file")
+    cleaned = []
+    for u in urls:
+        if not u.startswith(("http://","https://")):
+            u = "http://" + u
+        cleaned.append(u)
+    jid = str(uuid.uuid4())[:8]
+    ROUTER_JOBS[jid] = {"status": "running", "total": len(cleaned), "done": 0, "router_count": 0, "routers": [], "results": [], "timeout": max(3000, min(timeout, 60000)), "concurrency": max(1, min(concurrency, 5)), "started_at": datetime.utcnow().isoformat()}
+    _save_router_jobs()
+    asyncio.create_task(_run_scan_all(jid, cleaned))
+    return {"job_id": jid, "total": len(cleaned)}
+
+@app.get("/status-scan-all/{jid}")
+async def status_scan_all(jid: str):
+    if jid not in ROUTER_JOBS:
+        raise HTTPException(404)
+    job = ROUTER_JOBS[jid]
+    return {"status": job["status"], "total": job["total"], "done": job["done"], "router_count": job["router_count"], "routers": job["routers"], "results": job["results"][-100:]}
+
+@app.post("/stop-scan-all/{jid}")
+async def stop_scan_all(jid: str):
+    if jid not in ROUTER_JOBS:
+        raise HTTPException(404)
+    job = ROUTER_JOBS[jid]
+    if job["status"] in ("completed", "error"):
+        return {"ok": False, "message": "Already finished"}
+    job["status"] = "stopped"
+    _save_router_jobs()
+    return {"ok": True, "done": job["done"], "router_count": job["router_count"]}
+
+@app.get("/download-routers/{jid}")
+async def download_routers(jid: str):
+    if jid not in ROUTER_JOBS:
+        raise HTTPException(404)
+    job = ROUTER_JOBS[jid]
+    routers = job.get("routers", [])
+    if not routers:
+        raise HTTPException(400, "No routers found")
+    content = "\n".join(routers) + "\n"
+    return StreamingResponse(iter([content]), media_type="text/plain; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="routers_{jid}.txt"'})
+
+async def _run_scan_all(jid, urls):
+    job = ROUTER_JOBS[jid]
+    timeout = job["timeout"]
+    conc = job["concurrency"]
+    sem = asyncio.Semaphore(conc)
+    try:
+        async with async_playwright() as p:
+            try:
+                browser = await p.chromium.launch(headless=True, args=["--no-sandbox","--disable-dev-shm-usage","--disable-gpu"])
+            except Exception as e:
+                job["status"] = "error"
+                job["error"] = f"Browser launch failed: {str(e)[:150]}"
+                _save_router_jobs()
+                return
+            try:
+                async def one(idx, url):
+                    async with sem:
+                        if job["status"] == "stopped":
+                            return
+                        try:
+                            res = await _scan_one_url_auto(browser, idx, url, timeout)
+                        except Exception as e:
+                            res = {"index": idx, "url": url, "server": "", "title": "", "http_status": 0, "status": "failed", "reason": str(e)[:120], "is_router": False, "score": 0, "matched_keywords": []}
+                        job["results"].append(res)
+                        job["done"] += 1
+                        if res.get("is_router"):
+                            job["router_count"] += 1
+                            job["routers"].append(url)
+                        _save_router_jobs()
+                batch_size = 20
+                for i in range(0, len(urls), batch_size):
+                    if job["status"] == "stopped":
+                        break
+                    batch = urls[i:i+batch_size]
+                    await asyncio.gather(*[one(i+j, u) for j, u in enumerate(batch)])
+            finally:
+                await browser.close()
+        job["status"] = "stopped" if job["status"] == "stopped" else "completed"
+    except Exception as e:
+        job["status"] = "error"
+        job["error"] = str(e)[:200]
+    _save_router_jobs()
 
 if __name__ == "__main__":
     import uvicorn
