@@ -45,6 +45,25 @@ def _save_moxa_sms(): _save(os.path.join(BASE_TMP, "moxa_sms_jobs.json"), MOXA_S
 def _save_range(): _save(os.path.join(BASE_TMP, "range_jobs.json"), RANGE_JOBS)
 def _save_url_queue(): _save(os.path.join(BASE_TMP, "url_queue_jobs.json"), URL_QUEUE_JOBS)
 
+ROUTER_KEYWORDS = {
+    "4g router": 5, "3g router": 5, "lte router": 5, "cellular router": 5,
+    "sim router": 5, "mobile router": 5,
+    "4g modem": 5, "3g modem": 5, "lte modem": 5, "cellular modem": 5,
+    "cellular gateway": 5, "4g gateway": 5, "lte gateway": 5,
+    "oncell": 5,
+    "sim card": 5, "sim-card": 5, "simcard": 5, "usim": 5,
+    "imsi": 5, "imei": 5, "iccid": 5,
+    "4g-lte": 5, "lte-a": 5,
+    "teltonika": 4, "robustel": 4, "cradlepoint": 4, "peplink": 4,
+    "sierra wireless": 4, "moxa": 3,
+    "4g": 2, "3g": 2, "lte": 2, "cellular": 2, "wwan": 2, "hspa": 2, "umts": 2,
+    "router": 2, "modem": 2, "gateway": 2,
+    "apn": 1, "sim": 1,
+}
+ROUTER_THRESHOLD = 4
+
+
+
 INDEX_HTML = """<!DOCTYPE html>
 <html dir="rtl" lang="ar">
 <head>
@@ -91,6 +110,7 @@ td{padding:10px;border-bottom:1px solid rgba(255,255,255,.08)}
 .badge{padding:4px 10px;border-radius:20px;font-size:11px;font-weight:700}
 .badge-success{background:rgba(16,185,129,.2);color:#34d399}
 .badge-fail{background:rgba(239,68,68,.2);color:#f87171}
+.badge-normal{background:rgba(148,163,184,.2);color:#94a3b8}
 .download-link{display:inline-block;margin-top:15px;text-decoration:none;color:#fff;padding:10px 20px;background:rgba(16,185,129,.2);border:1px solid #10b981;border-radius:8px;font-size:14px;font-weight:600}
 </style>
 </head>
@@ -457,25 +477,41 @@ function switchSub(id,btn,prefix){
       return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
     });
   }
-  function updateProgress(done, total){
-    progressText.textContent = done + ' / ' + total + ' processed';
+  function updateProgress(done, total, routerCount){
+    var txt = done + ' / ' + total + ' processed';
+    if(typeof routerCount === 'number') txt += ' | 🎯 ' + routerCount + ' routers';
+    progressText.textContent = txt;
     var pct = total ? Math.round(done / total * 100) : 0;
     progressBar.style.width = pct + '%';
   }
   function showResult(x){
-    var html = '<div style="background:rgba(0,0,0,0.3);padding:15px;border-radius:10px;margin-bottom:12px">';
+    var isRouter = x.is_router;
+    var isFail = x.status !== 'ok';
+    var borderColor = isFail ? '#ef4444' : (isRouter ? '#10b981' : '#64748b');
+    var badgeHtml;
+    if(isFail) badgeHtml = '<span class="badge badge-fail">❌ FAIL</span>';
+    else if(isRouter) badgeHtml = '<span class="badge badge-success">✅ ROUTER</span>';
+    else badgeHtml = '<span class="badge badge-normal">⚪ NORMAL</span>';
+    var html = '<div style="background:rgba(0,0,0,0.3);padding:15px;border-radius:10px;margin-bottom:12px;border-right:4px solid ' + borderColor + '">';
     html += '<div style="font-weight:700;color:#38bdf8;margin-bottom:8px;word-break:break-all">#' + (x.index + 1) + ' — ' + esc(x.url) + '</div>';
     html += '<div style="display:flex;flex-wrap:wrap;gap:12px;font-size:12px;color:#9ca3af;margin-bottom:8px">';
     if(x.server) html += '<span>Server: <b style="color:#34d399">' + esc(x.server) + '</b></span>';
     if(x.http_status) html += '<span>HTTP: <b>' + x.http_status + '</b></span>';
-    html += '<span>' + (x.status === 'ok' ? '✅ OK' : '❌ FAIL') + (x.reason ? ' — ' + esc(x.reason) : '') + '</span>';
+    html += '<span>' + badgeHtml + '</span>';
+    if(x.score) html += '<span>Score: <b>' + x.score + '</b></span>';
     html += '</div>';
     if(x.title) html += '<div style="font-size:12px;color:#9ca3af;margin-bottom:8px">Title: ' + esc(x.title) + '</div>';
-    if(x.has_screenshot){
-      html += '<img src="/url-screenshot/' + current + '/' + x.index + '?t=' + Date.now() + '" style="max-width:100%;border-radius:8px;display:block">';
+    if(x.matched_keywords && x.matched_keywords.length){
+      html += '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">';
+      x.matched_keywords.forEach(function(kw){
+        html += '<span style="background:rgba(139,92,246,0.3);color:#a78bfa;padding:3px 8px;border-radius:12px;font-size:11px">' + esc(kw) + '</span>';
+      });
+      html += '</div>';
     }
+    if(x.reason) html += '<div style="font-size:11px;color:#f87171;margin-top:6px">' + esc(x.reason) + '</div>';
     html += '</div>';
     listEl.insertAdjacentHTML('afterbegin', html);
+  }
   }
   form.addEventListener('submit', async function(e){
     e.preventDefault();
@@ -512,7 +548,7 @@ function switchSub(id,btn,prefix){
       var r = await fetch('/next-url/' + current + '?count=' + count, {method:'POST'});
       var d = await r.json();
       if(d.results && d.results.length){ d.results.forEach(showResult); }
-      updateProgress(d.processed, d.total);
+      updateProgress(d.processed, d.total, d.router_count);
       if(d.processed > 0){ downloadLink.style.display = 'inline-block'; downloadLink.href = '/download-url-queue/' + current; }
       if(d.done){ nextBtn.textContent = '✅ All Done'; nextBtn.disabled = true; }
       else { nextBtn.textContent = '➡️ Next URL'; nextBtn.disabled = false; }
@@ -524,7 +560,7 @@ function switchSub(id,btn,prefix){
     resultsEl.style.display = 'block';
     fetch('/status-url-queue/' + saved).then(function(r){ return r.json(); }).then(function(d){
       if(d.detail) return;
-      updateProgress(d.processed, d.total);
+      updateProgress(d.processed, d.total, d.router_count);
       if(d.results && d.results.length){ showResult(d.results[d.results.length - 1]); }
       if(d.processed > 0){ downloadLink.style.display = 'inline-block'; downloadLink.href = '/download-url-queue/' + current; }
       nextBtn.style.display = 'block';
@@ -945,7 +981,7 @@ async def next_url(jid: str, count: int = 1):
 async def status_url_queue(jid: str):
     if jid not in URL_QUEUE_JOBS: raise HTTPException(404)
     job = URL_QUEUE_JOBS[jid]
-    return {"job_id": jid, "status": job["status"], "processed": job["next_index"], "total": job["total"], "results": job["results"][-50:]}
+    return {"job_id": jid, "status": job["status"], "processed": job["next_index"], "total": job["total"], "results": job["results"][-50:], "router_count": sum(1 for r in job["results"] if r.get("is_router"))}
 
 @app.get("/url-screenshot/{jid}/{idx}")
 async def url_screenshot(jid: str, idx: int):
@@ -958,28 +994,27 @@ async def download_url_queue(jid: str):
     if jid not in URL_QUEUE_JOBS: raise HTTPException(404)
     job = URL_QUEUE_JOBS[jid]
     buf = io.StringIO(); w = csv.writer(buf)
-    w.writerow(["#","URL","Server","Title","HTTP_Status","Status","Reason"])
+    w.writerow(["#","URL","Server","Title","HTTP_Status","Status","IsRouter","Score","Keywords","Reason"])
     for i, r in enumerate(job["results"], 1):
-        w.writerow([i, r.get("url",""), r.get("server",""), r.get("title",""), r.get("http_status",""), r.get("status",""), r.get("reason","")])
+        w.writerow([i, r.get("url",""), r.get("server",""), r.get("title",""),
+                    r.get("http_status",""), r.get("status",""),
+                    "YES" if r.get("is_router") else "no",
+                    r.get("score", 0),
+                    ",".join(r.get("matched_keywords", [])),
+                    r.get("reason","")])
     buf.seek(0)
     return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
                              headers={"Content-Disposition": f'attachment; filename="url_queue_{jid}.csv"'})
 
 async def _process_urls_batch(jid, urls_with_idx, timeout):
     results = []
-    shot_dir = os.path.join(SHOT_DIR, "urlq_" + jid)
-    os.makedirs(shot_dir, exist_ok=True)
-    try:
-        for _f in os.listdir(shot_dir):
-            try: os.remove(os.path.join(shot_dir, _f))
-            except Exception: pass
-    except Exception: pass
     try:
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True, args=["--no-sandbox","--disable-dev-shm-usage","--disable-gpu"])
             try:
                 for idx, url in urls_with_idx:
-                    res = {"index": idx, "url": url, "server": "", "title": "", "http_status": 0, "status": "failed", "reason": "", "has_screenshot": False}
+                    res = {"index": idx, "url": url, "server": "", "title": "", "http_status": 0,
+                           "status": "failed", "reason": "", "is_router": False, "score": 0, "matched_keywords": []}
                     ctx = None
                     try:
                         ctx = await browser.new_context(ignore_https_errors=True, viewport={"width":1280,"height":720})
@@ -993,13 +1028,28 @@ async def _process_urls_batch(jid, urls_with_idx, timeout):
                             if response:
                                 res["http_status"] = response.status
                                 for k, v in (response.headers or {}).items():
-                                    if k.lower() == "server": res["server"] = str(v)[:100]; break
-                            try: res["title"] = (await page.title() or "")[:200]
-                            except Exception: pass
+                                    if k.lower() == "server":
+                                        res["server"] = str(v)[:100]
+                                        break
                             try:
-                                await page.screenshot(path=os.path.join(shot_dir, f"{idx:05d}.png"), full_page=False)
-                                res["has_screenshot"] = True
-                            except Exception: pass
+                                tv = await page.title() or ""
+                                res["title"] = tv[:200]
+                            except Exception:
+                                tv = ""
+                            try:
+                                bt = await page.evaluate("() => document.body ? document.body.innerText : ''")
+                            except Exception:
+                                bt = ""
+                            combined = (tv + " " + (bt or "")).lower()
+                            score = 0
+                            matched = []
+                            for kw, weight in ROUTER_KEYWORDS.items():
+                                if kw in combined:
+                                    score += weight
+                                    matched.append(kw)
+                            res["is_router"] = score >= ROUTER_THRESHOLD
+                            res["score"] = score
+                            res["matched_keywords"] = matched
                             res["status"] = "ok"
                     except Exception as e:
                         res["reason"] = str(e)[:120]
@@ -1014,8 +1064,11 @@ async def _process_urls_batch(jid, urls_with_idx, timeout):
         done_idx = set(r["index"] for r in results)
         for idx, url in urls_with_idx:
             if idx not in done_idx:
-                results.append({"index": idx, "url": url, "server": "", "title": "", "http_status": 0, "status": "failed", "reason": str(e)[:120], "has_screenshot": False})
+                results.append({"index": idx, "url": url, "server": "", "title": "", "http_status": 0,
+                                "status": "failed", "reason": str(e)[:120], "is_router": False,
+                                "score": 0, "matched_keywords": []})
     return results
+
 
 if __name__ == "__main__":
     import uvicorn
