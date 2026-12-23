@@ -512,7 +512,6 @@ function switchSub(id,btn,prefix){
     html += '</div>';
     listEl.insertAdjacentHTML('afterbegin', html);
   }
-  }
   form.addEventListener('submit', async function(e){
     e.preventDefault();
     uploadBtn.disabled = true;
