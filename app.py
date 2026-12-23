@@ -324,8 +324,22 @@ try{
       if(['completed','error','stopped'].indexOf(d.status)!==-1){ clearInterval(timer); btn.disabled=false; }
     }catch(e){}
   }
-  var saved = localStorage.getItem('moxaJob');
-  if(saved){ current = saved; rc.style.display='block'; pollMoxa(); timer = setInterval(pollMoxa, 2000); }
+  (async function(){
+    try{
+      var jobsR = await fetch('/moxa-jobs'); var jobsD = await jobsR.json();
+      var jobs = jobsD.jobs || [];
+      var saved = localStorage.getItem('moxaJob');
+      var active = jobs.find(function(j){ return j.status === 'running'; });
+      if(active){ saved = active.job_id; }
+      else if(!saved || !jobs.some(function(j){ return j.job_id === saved; })){
+        saved = jobs.length > 0 ? jobs[0].job_id : null;
+      }
+      if(saved){
+        current = saved; localStorage.setItem('moxaJob', saved);
+        rc.style.display='block'; pollMoxa(); timer = setInterval(pollMoxa, 2000);
+      }
+    }catch(e){ console.error('Moxa resume:', e); }
+  })();
 }catch(e){ console.error('MoxaLogin:', e); }
 })();
 
@@ -383,8 +397,22 @@ try{
       if(['completed','error','stopped'].indexOf(d.status)!==-1){ clearInterval(timer); btn.disabled=false; stopBtn.style.display='none'; }
     }catch(e){}
   }
-  var saved = localStorage.getItem('smsJob');
-  if(saved){ current = saved; rc.style.display='block'; pollSms(); timer = setInterval(pollSms, 2000); }
+  (async function(){
+    try{
+      var jobsR = await fetch('/moxa-sms-jobs'); var jobsD = await jobsR.json();
+      var jobs = jobsD.jobs || [];
+      var saved = localStorage.getItem('smsJob');
+      var active = jobs.find(function(j){ return j.status === 'running'; });
+      if(active){ saved = active.job_id; }
+      else if(!saved || !jobs.some(function(j){ return j.job_id === saved; })){
+        saved = jobs.length > 0 ? jobs[0].job_id : null;
+      }
+      if(saved){
+        current = saved; localStorage.setItem('smsJob', saved);
+        rc.style.display='block'; pollSms(); timer = setInterval(pollSms, 2000);
+      }
+    }catch(e){ console.error('SMS resume:', e); }
+  })();
 }catch(e){ console.error('MoxaSMS:', e); }
 })();
 
@@ -450,8 +478,22 @@ try{
       if(d.status === 'completed' || d.status === 'error'){ clearInterval(timer); btn.disabled=false; }
     }catch(e){}
   }
-  var saved = localStorage.getItem('rangeJob');
-  if(saved){ current = saved; rc.style.display='block'; pollRange(); timer = setInterval(pollRange, 2000); }
+  (async function(){
+    try{
+      var jobsR = await fetch('/range-jobs'); var jobsD = await jobsR.json();
+      var jobs = jobsD.jobs || [];
+      var saved = localStorage.getItem('rangeJob');
+      var active = jobs.find(function(j){ return j.status === 'running' || j.status === 'processing' || j.status === 'pending' || j.status === 'paused'; });
+      if(active){ saved = active.job_id; }
+      else if(!saved || !jobs.some(function(j){ return j.job_id === saved; })){
+        saved = jobs.length > 0 ? jobs[0].job_id : null;
+      }
+      if(saved){
+        current = saved; localStorage.setItem('rangeJob', saved);
+        rc.style.display='block'; pollRange(); timer = setInterval(pollRange, 2000);
+      }
+    }catch(e){ console.error('Range resume:', e); }
+  })();
 }catch(e){ console.error('Range:', e); }
 })();
 
@@ -536,8 +578,22 @@ try{
       }
     }catch(e){}
   }
-  var saved = localStorage.getItem('scanAllJob');
-  if(saved){ current = saved; rc.style.display='block'; poll(); timer = setInterval(poll, 2000); }
+  (async function(){
+    try{
+      var jobsR = await fetch('/scan-all-jobs'); var jobsD = await jobsR.json();
+      var jobs = jobsD.jobs || [];
+      var saved = localStorage.getItem('scanAllJob');
+      var active = jobs.find(function(j){ return j.status === 'running'; });
+      if(active){ saved = active.job_id; }
+      else if(!saved || !jobs.some(function(j){ return j.job_id === saved; })){
+        saved = jobs.length > 0 ? jobs[0].job_id : null;
+      }
+      if(saved){
+        current = saved; localStorage.setItem('scanAllJob', saved);
+        rc.style.display='block'; poll(); timer = setInterval(poll, 2000);
+      }
+    }catch(e){ console.error('Scanner resume:', e); }
+  })();
 }catch(e){ console.error('AutoScanner:', e); }
 })();
 </script>
@@ -979,6 +1035,43 @@ async def _scan_one_url_auto(browser, idx, url, timeout):
             try: await ctx.close()
             except Exception: pass
     return res
+
+
+@app.get("/moxa-jobs")
+async def moxa_jobs_list():
+    items = [{"job_id":k, "status":v.get("status",""), "total":v.get("total",0),
+              "done":v.get("done",0), "success_count":v.get("success_count",0),
+              "created_at":v.get("created_at","")}
+             for k, v in MOXA_JOBS.items()]
+    items.sort(key=lambda x: x.get("created_at",""), reverse=True)
+    return {"jobs": items}
+
+@app.get("/moxa-sms-jobs")
+async def moxa_sms_jobs_list():
+    items = [{"job_id":k, "status":v.get("status",""), "total":v.get("total",0),
+              "done":v.get("done",0), "success_count":v.get("success_count",0),
+              "created_at":v.get("created_at","")}
+             for k, v in MOXA_SMS_JOBS.items()]
+    items.sort(key=lambda x: x.get("created_at",""), reverse=True)
+    return {"jobs": items}
+
+@app.get("/range-jobs")
+async def range_jobs_list():
+    items = [{"job_id":k, "status":v.get("status",""), "processed":v.get("processed",0),
+              "start_ip":v.get("start_ip",""), "last_ip":v.get("last_ip",""),
+              "created_at":v.get("created_at","")}
+             for k, v in RANGE_JOBS.items()]
+    items.sort(key=lambda x: x.get("created_at",""), reverse=True)
+    return {"jobs": items}
+
+@app.get("/scan-all-jobs")
+async def scan_all_jobs_list():
+    items = [{"job_id":k, "status":v.get("status",""), "total":v.get("total",0),
+              "done":v.get("done",0), "router_count":v.get("router_count",0),
+              "created_at":v.get("started_at","")}
+             for k, v in ROUTER_JOBS.items()]
+    items.sort(key=lambda x: x.get("created_at",""), reverse=True)
+    return {"jobs": items}
 
 if __name__ == "__main__":
     import uvicorn
