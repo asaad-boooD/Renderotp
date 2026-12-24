@@ -214,7 +214,7 @@ td{padding:10px;border-bottom:1px solid rgba(255,255,255,.08)}
 <span class="badge" style="background:rgba(255,255,255,.1);color:#9ca3af" id="rangeTotalBadge">📊 Total: 0</span>
 </div>
 <button id="rangeContinueBtn" class="btn btn-purple" style="display:none;margin-bottom:10px">➡️ Next Batch</button>
-<a id="rangeDownloadLink" class="download-link" href="#" style="display:none;margin-bottom:10px">📥 Download CSV</a>
+<a id="rangeDownloadLink" class="download-link" href="#" style="display:none;margin-bottom:10px">📥 Download TXT</a>
 <div class="table-container"><table id="rangeResultsTable">
 <thead><tr><th>#</th><th>IP</th><th>Port</th><th>Server</th><th>Title</th><th>Status</th><th>📸</th></tr></thead>
 <tbody></tbody></table></div>
