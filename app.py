@@ -31,6 +31,10 @@ def _save_moxa_sms(): _save(os.path.join(BASE_TMP, "moxa_sms_jobs.json"), MOXA_S
 def _save_range(): _save(os.path.join(BASE_TMP, "range_jobs.json"), RANGE_JOBS)
 def _save_router(): _save(os.path.join(BASE_TMP, "router_jobs.json"), ROUTER_JOBS)
 
+URL_SHOT_JOBS = _load(os.path.join(BASE_TMP, "url_shot_jobs.json"))
+def _save_url_shot(): _save(os.path.join(BASE_TMP, "url_shot_jobs.json"), URL_SHOT_JOBS)
+
+
 for _jid, _job in list(ROUTER_JOBS.items()):
     if _job.get("status") == "running":
         _job["status"] = "stopped"; _job["error"] = "interrupted"
@@ -179,8 +183,29 @@ td{padding:10px;border-bottom:1px solid rgba(255,255,255,.08)}
 <button class="sub-tab-btn active" onclick="switchSub('insp-single',this,'insp')">🔍 Single</button>
 <button class="sub-tab-btn" onclick="switchSub('insp-range',this,'insp')">📡 IP Range</button>
 <button class="sub-tab-btn" onclick="switchSub('insp-queue',this,'insp')">🎯 Auto Scanner</button>
+<button class="sub-tab-btn" onclick="switchSub('insp-shot',this,'insp')">📸 URL Shot</button>
 </div>
 
+<div id="insp-shot" data-subcontent="insp" style="display:none">
+<h2>📸 URL Screenshot</h2>
+<form id="urlShotForm">
+<label>URLs file:</label>
+<input type="file" id="urlShotFile" accept=".txt" required>
+<div class="grid-2">
+<div><label>URLs per click:</label><input type="number" id="urlShotCount" value="1" min="1" max="20" required></div>
+<div><label>Timeout (ms):</label><input type="number" id="urlShotTimeout" value="15000" min="5000" max="60000" required></div>
+</div>
+<button type="submit" id="urlShotBtn" class="btn btn-blue">📤 Upload</button>
+</form>
+<div class="status-box" id="urlShotStatus"></div>
+<div id="urlShotResults" style="display:none">
+<div class="progress-wrap"><div class="progress-bar purple" id="urlShotProgressBar" style="width:0%"></div></div>
+<p id="urlShotProgress" style="font-size:13px;color:#9ca3af;margin:8px 0">0 / 0</p>
+<button type="button" id="urlShotNextBtn" class="btn btn-purple" style="display:none;margin-bottom:15px">➡️ Next URL</button>
+<a id="urlShotDownloadLink" class="download-link" href="#" style="display:none;margin-bottom:15px">📥 Download TXT</a>
+<div id="urlShotList"></div>
+</div>
+</div>
 <div id="insp-single" data-subcontent="insp" style="display:block">
 <h2>Inspect Single Page</h2>
 <form action="/inspect" method="get" target="_blank">
@@ -595,6 +620,96 @@ try{
     }catch(e){ console.error('Scanner resume:', e); }
   })();
 }catch(e){ console.error('AutoScanner:', e); }
+})();
+
+(function(){
+try{
+  var form = document.getElementById('urlShotForm'); if(!form) return;
+  var uploadBtn = document.getElementById('urlShotBtn');
+  var nextBtn = document.getElementById('urlShotNextBtn');
+  var statusEl = document.getElementById('urlShotStatus');
+  var resultsEl = document.getElementById('urlShotResults');
+  var listEl = document.getElementById('urlShotList');
+  var progressText = document.getElementById('urlShotProgress');
+  var progressBar = document.getElementById('urlShotProgressBar');
+  var downloadLink = document.getElementById('urlShotDownloadLink');
+  var current = null;
+  function esc(s){ if(!s) return ''; return String(s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+  function upd(d,t){ progressText.textContent = d+' / '+t+' processed'; var p = t ? Math.round(d/t*100) : 0; progressBar.style.width = p+'%'; }
+  function show(x){
+    var bc = x.status!=='ok' ? '#ef4444' : '#10b981';
+    var b = x.status!=='ok' ? '<span class="badge badge-fail">❌ FAIL</span>' : '<span class="badge badge-success">✅ OK</span>';
+    var h = '<div style="background:rgba(0,0,0,.3);padding:15px;border-radius:10px;margin-bottom:12px;border-right:4px solid '+bc+'">';
+    h += '<div style="font-weight:700;color:#38bdf8;margin-bottom:8px;word-break:break-all">#'+(x.index+1)+' — '+esc(x.url)+'</div>';
+    h += '<div style="display:flex;flex-wrap:wrap;gap:12px;font-size:12px;color:#9ca3af;margin-bottom:8px">';
+    if(x.server) h += '<span>Server: <b style="color:#34d399">'+esc(x.server)+'</b></span>';
+    if(x.http_status) h += '<span>HTTP: <b>'+x.http_status+'</b></span>';
+    h += '<span>'+b+'</span></div>';
+    if(x.title) h += '<div style="font-size:12px;color:#9ca3af;margin-bottom:8px">Title: '+esc(x.title)+'</div>';
+    if(x.reason) h += '<div style="font-size:11px;color:#f87171;margin-bottom:8px">'+esc(x.reason)+'</div>';
+    if(x.has_screenshot) h += '<img src="/url-shot-img/'+current+'/'+x.index+'?t='+Date.now()+'" style="max-width:100%;border-radius:8px;display:block">';
+    h += '</div>';
+    listEl.insertAdjacentHTML('afterbegin', h);
+  }
+  form.addEventListener('submit', async function(e){
+    e.preventDefault();
+    uploadBtn.disabled = true; uploadBtn.textContent = '⏳ Uploading...';
+    statusEl.style.display = 'block'; statusEl.textContent = 'Uploading...';
+    var fd = new FormData();
+    fd.append('file', document.getElementById('urlShotFile').files[0]);
+    fd.append('timeout', document.getElementById('urlShotTimeout').value);
+    try{
+      var r = await fetch('/start-url-shot', {method:'POST', body:fd});
+      var d = await r.json();
+      if(!r.ok) throw new Error(d.detail || 'Error');
+      current = d.job_id; localStorage.setItem('urlShotJob', d.job_id);
+      statusEl.textContent = 'Ready — '+d.total+' URLs. Click Next.';
+      resultsEl.style.display = 'block'; nextBtn.style.display = 'block';
+      nextBtn.disabled = false; nextBtn.textContent = '➡️ Next URL';
+      listEl.innerHTML = ''; downloadLink.style.display = 'none';
+      upd(0, d.total);
+    }catch(err){ statusEl.textContent = '❌ '+err.message; }
+    uploadBtn.disabled = false; uploadBtn.textContent = '📤 Upload';
+  });
+  nextBtn.addEventListener('click', async function(){
+    if(!current) return;
+    nextBtn.disabled = true; nextBtn.textContent = '⏳ Processing...';
+    var cnt = parseInt(document.getElementById('urlShotCount').value || '1');
+    try{
+      listEl.innerHTML = '';
+      var r = await fetch('/next-url-shot/'+current+'?count='+cnt, {method:'POST'});
+      var d = await r.json();
+      if(d.results && d.results.length){ d.results.forEach(show); }
+      upd(d.processed, d.total);
+      if(d.processed > 0){ downloadLink.style.display = 'inline-block'; downloadLink.href = '/download-url-shot/'+current; }
+      if(d.done){ nextBtn.textContent = '✅ All Done'; nextBtn.disabled = true; }
+      else { nextBtn.textContent = '➡️ Next URL'; nextBtn.disabled = false; }
+    }catch(err){ nextBtn.textContent = '❌ Error — Retry'; nextBtn.disabled = false; }
+  });
+  (async function(){
+    try{
+      var jr = await fetch('/url-shot-jobs'); var jd = await jr.json();
+      var jobs = jd.jobs || [];
+      var saved = localStorage.getItem('urlShotJob');
+      var active = jobs.find(function(j){ return j.status === 'processing'; });
+      if(active) saved = active.job_id;
+      else if(!saved || !jobs.some(function(j){ return j.job_id === saved; })) saved = jobs.length ? jobs[0].job_id : null;
+      if(saved){
+        current = saved; localStorage.setItem('urlShotJob', saved);
+        resultsEl.style.display = 'block';
+        var sr = await fetch('/status-url-shot/'+saved); var sd = await sr.json();
+        if(!sd.detail){
+          upd(sd.processed, sd.total);
+          if(sd.results && sd.results.length) show(sd.results[sd.results.length-1]);
+          if(sd.processed > 0){ downloadLink.style.display = 'inline-block'; downloadLink.href = '/download-url-shot/'+current; }
+          nextBtn.style.display = 'block';
+          if(sd.processed >= sd.total){ nextBtn.textContent = '✅ All Done'; nextBtn.disabled = true; }
+          else { nextBtn.disabled = false; nextBtn.textContent = '➡️ Next URL'; }
+        }
+      }
+    }catch(e){}
+  })();
+}catch(e){ console.error('URLShot:', e); }
 })();
 </script>
 </body></html>'''
@@ -1072,6 +1187,124 @@ async def scan_all_jobs_list():
              for k, v in ROUTER_JOBS.items()]
     items.sort(key=lambda x: x.get("created_at",""), reverse=True)
     return {"jobs": items}
+
+
+# ===== URL SCREENSHOT =====
+@app.post("/start-url-shot")
+async def start_url_shot(file: UploadFile = File(...), timeout: int = Form(15000)):
+    raw = await file.read()
+    urls = [ln.strip() for ln in raw.decode("utf-8","ignore").splitlines() if ln.strip() and not ln.startswith("#")]
+    if not urls: raise HTTPException(400, "Empty")
+    cleaned = [(u if u.startswith(("http://","https://")) else "http://"+u) for u in urls]
+    jid = str(uuid.uuid4())[:8]
+    URL_SHOT_JOBS[jid] = {"status":"ready","urls":cleaned,"next_index":0,"total":len(cleaned),
+        "results":[],"timeout":max(5000,min(timeout,60000)),"created_at":datetime.utcnow().isoformat()}
+    _save_url_shot()
+    return {"job_id": jid, "total": len(cleaned)}
+
+@app.post("/next-url-shot/{jid}")
+async def next_url_shot(jid: str, count: int = 1):
+    if jid not in URL_SHOT_JOBS: raise HTTPException(404)
+    job = URL_SHOT_JOBS[jid]
+    if job["next_index"] >= job["total"]:
+        return {"done": True, "results": [], "processed": job["next_index"], "total": job["total"]}
+    count = max(1, min(count, 20))
+    timeout = job.get("timeout", 15000)
+    start_idx = job["next_index"]
+    end_idx = min(start_idx + count, job["total"])
+    pairs = [(i, job["urls"][i]) for i in range(start_idx, end_idx)]
+    job["status"] = "processing"; _save_url_shot()
+    try:
+        results = await _url_shot_batch(jid, pairs, timeout)
+    except Exception as e:
+        results = [{"index":i,"url":u,"server":"","title":"","http_status":0,
+                    "status":"failed","reason":str(e)[:120],"has_screenshot":False} for i,u in pairs]
+    job["results"].extend(results); job["next_index"] = end_idx
+    job["status"] = "completed" if job["next_index"] >= job["total"] else "ready"
+    _save_url_shot()
+    return {"done": job["status"]=="completed", "results": results,
+            "processed": job["next_index"], "total": job["total"]}
+
+@app.get("/status-url-shot/{jid}")
+async def status_url_shot(jid: str):
+    if jid not in URL_SHOT_JOBS: raise HTTPException(404)
+    j = URL_SHOT_JOBS[jid]
+    return {"job_id":jid,"status":j["status"],"processed":j["next_index"],
+            "total":j["total"],"results":j["results"][-50:]}
+
+@app.get("/url-shot-img/{jid}/{idx}")
+async def url_shot_img(jid: str, idx: int):
+    path = os.path.join(SHOT_DIR, "urlshot_" + jid, f"{idx:05d}.png")
+    if not os.path.exists(path): raise HTTPException(404)
+    return FileResponse(path, media_type="image/png")
+
+@app.get("/download-url-shot/{jid}")
+async def download_url_shot(jid: str):
+    if jid not in URL_SHOT_JOBS: raise HTTPException(404)
+    urls = [r.get("url","") for r in URL_SHOT_JOBS[jid].get("results",[]) if r.get("url")]
+    if not urls: raise HTTPException(400, "No URLs processed")
+    content = "\n".join(urls) + "\n"
+    return StreamingResponse(iter([content]), media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="url_shot_{jid}.txt"'})
+
+@app.get("/url-shot-jobs")
+async def url_shot_jobs():
+    items = [{"job_id":k,"status":v.get("status",""),"total":v.get("total",0),
+              "done":v.get("next_index",0),"created_at":v.get("created_at","")}
+             for k,v in URL_SHOT_JOBS.items()]
+    items.sort(key=lambda x: x.get("created_at",""), reverse=True)
+    return {"jobs": items}
+
+async def _url_shot_batch(jid, pairs, timeout):
+    results = []
+    sd = os.path.join(SHOT_DIR, "urlshot_" + jid)
+    os.makedirs(sd, exist_ok=True)
+    # حذف الصور القديمة
+    try:
+        for f in os.listdir(sd):
+            try: os.remove(os.path.join(sd, f))
+            except Exception: pass
+    except Exception: pass
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True, args=["--no-sandbox","--disable-dev-shm-usage"])
+            try:
+                for idx, url in pairs:
+                    res = {"index":idx,"url":url,"server":"","title":"","http_status":0,
+                           "status":"failed","reason":"","has_screenshot":False}
+                    ctx = None
+                    try:
+                        ctx = await browser.new_context(ignore_https_errors=True, viewport={"width":1280,"height":720})
+                        page = await ctx.new_page()
+                        resp = None
+                        try: resp = await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+                        except Exception as e: res["reason"] = str(e)[:120]
+                        else:
+                            if resp:
+                                res["http_status"] = resp.status
+                                for k,v in (resp.headers or {}).items():
+                                    if k.lower() == "server": res["server"] = str(v)[:100]; break
+                            try: res["title"] = (await page.title() or "")[:200]
+                            except Exception: pass
+                            try:
+                                await page.screenshot(path=os.path.join(sd, f"{idx:05d}.png"), full_page=False)
+                                res["has_screenshot"] = True
+                            except Exception: pass
+                            res["status"] = "ok"
+                    except Exception as e: res["reason"] = str(e)[:120]
+                    finally:
+                        if ctx:
+                            try: await ctx.close()
+                            except Exception: pass
+                    results.append(res)
+            finally: await browser.close()
+    except Exception as e:
+        done_idx = set(r["index"] for r in results)
+        for idx, url in pairs:
+            if idx not in done_idx:
+                results.append({"index":idx,"url":url,"server":"","title":"","http_status":0,
+                                "status":"failed","reason":str(e)[:120],"has_screenshot":False})
+    return results
 
 if __name__ == "__main__":
     import uvicorn
