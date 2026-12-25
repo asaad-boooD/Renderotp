@@ -798,7 +798,13 @@ try{
       if(d.detail){ clearInterval(timer); return; }
       var pct = d.total ? Math.round(d.done/d.total*100) : 0;
       document.getElementById('luciScanProgressBar').style.width = pct + '%';
-      document.getElementById('luciScanProgress').textContent = d.done + '/' + d.total + ' (' + pct + '%) - ' + d.status;
+      var etaTxt = '';
+      if(d.eta_seconds && d.rate_per_sec && d.status === 'running'){
+        var em = Math.floor(d.eta_seconds / 60);
+        var es = d.eta_seconds % 60;
+        etaTxt = ' | ' + d.rate_per_sec + '/s | ETA: ' + em + 'm ' + es + 's';
+      }
+      document.getElementById('luciScanProgress').textContent = d.done + '/' + d.total + ' (' + pct + '%) - ' + d.status + etaTxt;
       document.getElementById('luciScanFoundBadge').textContent = '📡 Found: ' + (d.found_count || 0);
       document.getElementById('luciScanSmsBadge').textContent = '📱 SMS: ' + (d.sms_count || 0);
       document.getElementById('luciScanDoneBadge').textContent = '✅ Done: ' + d.done;
@@ -1498,22 +1504,34 @@ def _luci_check_router(target, timeout):
 
 def _luci_scan_sync(jid, targets, timeout, threads):
     job = LUCI_SCAN_JOBS[jid]
+    CHUNK_SIZE = 500
     with ThreadPoolExecutor(max_workers=threads) as ex:
-        futs = {ex.submit(_luci_check_router, t, timeout): t for t in targets}
-        for fut in as_completed(futs):
+        idx = 0
+        total = len(targets)
+        while idx < total:
             if job.get("status") == "stopped":
-                for f in futs: f.cancel()
-                break
-            try:
-                res = fut.result()
-                if res:
-                    job["results"].append(res)
-                    if res.get("has_sms"):
-                        job["sms_count"] = job.get("sms_count", 0) + 1
-                    _save_luci_scan()
-            except Exception:
-                pass
-            job["done"] += 1
+                return
+            end_idx = min(idx + CHUNK_SIZE, total)
+            chunk_futs = {}
+            for i2 in range(idx, end_idx):
+                fut = ex.submit(_luci_check_router, targets[i2], timeout)
+                chunk_futs[fut] = targets[i2]
+            for fut in as_completed(chunk_futs):
+                if job.get("status") == "stopped":
+                    for f in chunk_futs: f.cancel()
+                    return
+                try:
+                    res = fut.result()
+                    if res:
+                        job["results"].append(res)
+                        if res.get("has_sms"):
+                            job["sms_count"] = job.get("sms_count", 0) + 1
+                except Exception:
+                    pass
+                job["done"] += 1
+            idx = end_idx
+            _save_luci_scan()
+
 
 async def _run_luci_scan(jid, targets, timeout, threads):
     try:
@@ -1588,7 +1606,8 @@ async def start_luci_scan(
     threads = max(1, min(threads, 100))
     jid = str(uuid.uuid4())[:8]
     LUCI_SCAN_JOBS[jid] = {"status":"running","total":len(targets),"done":0,"results":[],"sms_count":0,
-                           "timeout":timeout,"threads":threads,"created_at":datetime.utcnow().isoformat()}
+                           "timeout":timeout,"threads":threads,"created_at":datetime.utcnow().isoformat(),
+                           "started_at":datetime.utcnow().isoformat()}
     _save_luci_scan()
     asyncio.create_task(_run_luci_scan(jid, targets, timeout, threads))
     return {"job_id": jid, "total": len(targets)}
@@ -1597,8 +1616,22 @@ async def start_luci_scan(
 async def status_luci_scan(jid: str):
     if jid not in LUCI_SCAN_JOBS: raise HTTPException(404)
     j = LUCI_SCAN_JOBS[jid]
+    eta = None
+    rate = None
+    if j.get("started_at") and j.get("done", 0) > 0 and j.get("status") == "running":
+        try:
+            start_dt = datetime.fromisoformat(j["started_at"])
+            elapsed = (datetime.utcnow() - start_dt).total_seconds()
+            if elapsed > 0:
+                rate = j["done"] / elapsed
+                remaining = j["total"] - j["done"]
+                if rate > 0:
+                    eta = int(remaining / rate)
+        except Exception:
+            pass
     return {"status":j.get("status",""),"total":j.get("total",0),"done":j.get("done",0),
             "found_count":len(j.get("results",[])),"sms_count":j.get("sms_count",0),
+            "eta_seconds":eta,"rate_per_sec":round(rate,2) if rate else None,
             "results":j.get("results",[])[-50:]}
 
 @app.post("/stop-luci-scan/{jid}")
