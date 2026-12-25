@@ -1,3 +1,6 @@
+import ipaddress
+import requests
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import asyncio, base64, csv, io, json, os, socket, tempfile, uuid
 from datetime import datetime
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
@@ -33,6 +36,10 @@ def _save_router(): _save(os.path.join(BASE_TMP, "router_jobs.json"), ROUTER_JOB
 
 URL_SHOT_JOBS = _load(os.path.join(BASE_TMP, "url_shot_jobs.json"))
 def _save_url_shot(): _save(os.path.join(BASE_TMP, "url_shot_jobs.json"), URL_SHOT_JOBS)
+
+LUCI_SCAN_JOBS = _load(os.path.join(BASE_TMP, "luci_scan_jobs.json"))
+def _save_luci_scan(): _save(os.path.join(BASE_TMP, "luci_scan_jobs.json"), LUCI_SCAN_JOBS)
+
 
 
 for _jid, _job in list(ROUTER_JOBS.items()):
@@ -71,6 +78,7 @@ body{font-family:Cairo,sans-serif;background:#0b0f19;color:#f3f4f6;margin:0;padd
 .tab-btn{background:rgba(17,24,39,.7);border:1px solid rgba(255,255,255,.08);color:#9ca3af;padding:12px 24px;border-radius:12px;cursor:pointer;font-family:inherit;font-weight:600;font-size:15px;white-space:nowrap;flex:1}
 .tab-btn.active{background:rgba(139,92,246,.15);border-color:#8b5cf6;color:#8b5cf6}
 .tab-btn.insp.active{background:rgba(16,185,129,.15);border-color:#10b981;color:#10b981}
+.tab-btn.luci.active{background:rgba(6,182,212,.15);border-color:#06b6d4;color:#06b6d4}
 .sub-tabs{display:flex;gap:8px;margin-bottom:20px;background:rgba(0,0,0,.2);padding:5px;border-radius:12px}
 .sub-tab-btn{flex:1;padding:10px;background:transparent;border:none;color:#9ca3af;font-family:inherit;font-weight:600;cursor:pointer;border-radius:8px}
 .sub-tab-btn.active{background:rgba(139,92,246,.2);color:#fff}
@@ -112,6 +120,7 @@ td{padding:10px;border-bottom:1px solid rgba(255,255,255,.08)}
 <div class="tabs">
 <button class="tab-btn active" onclick="switchTab('tab-moxa',this)">🔐 Moxa</button>
 <button class="tab-btn insp" onclick="switchTab('tab-insp',this)">🕵️ Inspector</button>
+<button class="tab-btn luci" onclick="switchTab('tab-luci-scan',this)">📶 LuCI Scan</button>
 </div>
 
 <div id="tab-moxa" class="card active">
@@ -284,6 +293,39 @@ td{padding:10px;border-bottom:1px solid rgba(255,255,255,.08)}
 </div>
 
 </div>
+<div id="tab-luci-scan" class="card">
+<h2>📶 LuCI Router Scanner</h2>
+<p style="color:#9ca3af;font-size:13px;margin-bottom:15px;">ارفع ملف أهداف (IP:port أو CIDR) — يكتشف LuCI Cellular routers ويكتشف SMS تلقائياً.</p>
+<form id="luciScanForm">
+<label>IPs file — IP، IP:port، CIDR، أو IP range (a.b.c.d-e.f.g.h):</label>
+<input type="file" id="luciScanFile" accept=".txt" required>
+<label>Ports file — اختياري (يدمج كل IP × كل بورت، سطر لكل بورت أو مفصولة بفواصل):</label>
+<input type="file" id="luciPortsFile" accept=".txt">
+<div class="grid-2">
+<div><label>Timeout (sec):</label><input type="number" id="luciScanTimeout" value="4.5" min="1" max="30" step="0.5" required></div>
+<div><label>Threads:</label><input type="number" id="luciScanThreads" value="30" min="1" max="100" required></div>
+</div>
+<div style="display:flex;gap:10px">
+<button type="submit" id="luciScanBtn" class="btn btn-blue" style="flex:1">🚀 Start Scan</button>
+<button type="button" id="luciScanStopBtn" class="btn btn-red" style="flex:1;display:none">⏹ Stop</button>
+</div>
+</form>
+<div class="status-box" id="luciScanStatus"></div>
+<div id="luciScanResults" style="display:none">
+<div class="progress-wrap"><div class="progress-bar" id="luciScanProgressBar" style="width:0%"></div></div>
+<p id="luciScanProgress" style="font-size:13px;color:#9ca3af;margin:8px 0"></p>
+<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:15px">
+<span class="badge badge-success" id="luciScanFoundBadge">📡 Found: 0</span>
+<span class="badge badge-success" id="luciScanSmsBadge">📱 SMS: 0</span>
+<span class="badge" style="background:rgba(255,255,255,.1);color:#9ca3af" id="luciScanDoneBadge">✅ Done: 0</span>
+</div>
+<a id="luciScanDownloadLink" class="download-link" href="#" style="display:none;margin-bottom:15px">📥 Download TXT</a>
+<div class="table-container"><table id="luciScanTable">
+<thead><tr><th>#</th><th>Target</th><th>Title</th><th>Reasons</th><th>SMS</th></tr></thead>
+<tbody></tbody></table></div>
+</div>
+</div>
+
 </div>
 
 <script>
@@ -710,6 +752,88 @@ try{
     }catch(e){}
   })();
 }catch(e){ console.error('URLShot:', e); }
+})();
+
+(function(){
+try{
+  var form = document.getElementById('luciScanForm'); if(!form) return;
+  var btn = document.getElementById('luciScanBtn');
+  var stopBtn = document.getElementById('luciScanStopBtn');
+  var st = document.getElementById('luciScanStatus');
+  var rc = document.getElementById('luciScanResults');
+  var timer = null, current = null;
+  function esc(s){ if(!s) return ''; return String(s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+  stopBtn.addEventListener('click', async function(){
+    if(!current) return;
+    if(!confirm('Stop scanning?')) return;
+    try{ await fetch('/stop-luci-scan/'+current, {method:'POST'}); st.textContent='Stopping...'; }catch(e){}
+  });
+  form.addEventListener('submit', async function(e){
+    e.preventDefault();
+    btn.disabled = true; btn.textContent = '⏳ Uploading...';
+    st.style.display = 'block'; st.textContent = 'Uploading...';
+    var fd = new FormData();
+    fd.append('file', document.getElementById('luciScanFile').files[0]);
+    var pf = document.getElementById('luciPortsFile');
+    if(pf && pf.files && pf.files.length) fd.append('ports_file', pf.files[0]);
+    fd.append('timeout', document.getElementById('luciScanTimeout').value);
+    fd.append('threads', document.getElementById('luciScanThreads').value);
+    try{
+      var r = await fetch('/start-luci-scan', {method:'POST', body:fd});
+      var d = await r.json();
+      if(!r.ok) throw new Error(d.detail || 'Error');
+      current = d.job_id; localStorage.setItem('luciScanJob', d.job_id);
+      st.textContent = 'Scanning ' + d.total + ' targets...';
+      rc.style.display = 'block'; stopBtn.style.display = 'block';
+      btn.textContent = '⏳ Scanning...';
+      if(timer) clearInterval(timer);
+      timer = setInterval(poll, 2000); poll();
+    }catch(err){ st.textContent = 'Error: ' + err.message; btn.disabled = false; btn.textContent = '🚀 Start Scan'; }
+  });
+  async function poll(){
+    if(!current) return;
+    try{
+      var r = await fetch('/status-luci-scan/' + current);
+      var d = await r.json();
+      if(d.detail){ clearInterval(timer); return; }
+      var pct = d.total ? Math.round(d.done/d.total*100) : 0;
+      document.getElementById('luciScanProgressBar').style.width = pct + '%';
+      document.getElementById('luciScanProgress').textContent = d.done + '/' + d.total + ' (' + pct + '%) - ' + d.status;
+      document.getElementById('luciScanFoundBadge').textContent = '📡 Found: ' + (d.found_count || 0);
+      document.getElementById('luciScanSmsBadge').textContent = '📱 SMS: ' + (d.sms_count || 0);
+      document.getElementById('luciScanDoneBadge').textContent = '✅ Done: ' + d.done;
+      var html = '';
+      (d.results || []).slice().reverse().forEach(function(x, i){
+        var smsB = x.has_sms ? '<span class="badge badge-success">📱 SMS</span>' : '<span class="badge badge-normal">-</span>';
+        var rH = (x.reasons||[]).map(function(r){ return '<span class="badge" style="background:rgba(6,182,212,.2);color:#22d3ee;margin:2px">'+esc(r)+'</span>'; }).join('');
+        html += '<tr><td>'+(i+1)+'</td><td dir="ltr">'+esc(x.ip)+':'+x.port+'</td><td dir="ltr" style="font-size:11px">'+esc(x.title||'-')+'</td><td dir="ltr">'+(rH||'-')+'</td><td>'+smsB+'</td></tr>';
+      });
+      document.querySelector('#luciScanTable tbody').innerHTML = html;
+      stopBtn.style.display = (d.status === 'running') ? 'block' : 'none';
+      if((d.found_count || 0) > 0){
+        var dl = document.getElementById('luciScanDownloadLink');
+        dl.style.display = 'inline-block'; dl.href = '/download-luci-scan/' + current;
+      }
+      if(d.status === 'completed' || d.status === 'stopped' || d.status === 'error'){
+        clearInterval(timer); btn.disabled = false; btn.textContent = '🚀 Start Scan'; stopBtn.style.display = 'none';
+      }
+    }catch(e){ console.error(e); }
+  }
+  (async function(){
+    try{
+      var jr = await fetch('/luci-scan-jobs'); var jd = await jr.json();
+      var jobs = jd.jobs || [];
+      var saved = localStorage.getItem('luciScanJob');
+      var active = jobs.find(function(j){ return j.status === 'running'; });
+      if(active) saved = active.job_id;
+      else if(!saved || !jobs.some(function(j){ return j.job_id === saved; })) saved = jobs.length ? jobs[0].job_id : null;
+      if(saved){
+        current = saved; localStorage.setItem('luciScanJob', saved);
+        rc.style.display = 'block'; poll(); timer = setInterval(poll, 2000);
+      }
+    }catch(e){}
+  })();
+}catch(e){ console.error('LuciScan:', e); }
 })();
 </script>
 </body></html>'''
@@ -1305,6 +1429,202 @@ async def _url_shot_batch(jid, pairs, timeout):
                 results.append({"index":idx,"url":url,"server":"","title":"","http_status":0,
                                 "status":"failed","reason":str(e)[:120],"has_screenshot":False})
     return results
+
+
+# ===== LUCI SCANNER =====
+LUCI_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Connection": "close",
+}
+LUCI_SMS_PATHS = [
+    "/cgi-bin/luci/admin/services/sms",
+    "/cgi-bin/luci/admin/modem/sms",
+    "/cgi-bin/luci/admin/services/sms-tool",
+]
+
+def _luci_port_open(ip, port, timeout):
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+def _luci_check_router(target, timeout):
+    try:
+        parts = target.rsplit(":", 1)
+        if len(parts) != 2: return None
+        ip, port_str = parts
+        port = int(port_str)
+    except Exception:
+        return None
+    if not _luci_port_open(ip, port, min(timeout, 2.8)):
+        return None
+    scheme = "https" if port == 443 else "http"
+    base = f"{scheme}://{ip}:{port}"
+    session = requests.Session()
+    session.headers.update(LUCI_HEADERS)
+    session.verify = False
+    title = ""; is_target = False; has_sms = False; reasons = []
+    try:
+        r = session.get(f"{base}/cgi-bin/luci", timeout=timeout, allow_redirects=True)
+        text = r.text
+        low = text.lower()
+        if "<title>" in low:
+            si = low.find("<title>") + 7
+            ei = low.find("</title>", si)
+            if ei > si: title = text[si:ei].strip()[:55]
+        if "luci_username" in low and "luci-static/bootstrap" in low:
+            is_target = True; reasons.append("luci-form")
+        if "cellular status" in low or ("cellular" in low and "strength" in low):
+            is_target = True; reasons.append("Cellular")
+        if "cell_router" in low: reasons.append("Cell_Router")
+        if "cm685" in low: reasons.append("CM685")
+    except Exception:
+        return None
+    if not is_target: return None
+    for path in LUCI_SMS_PATHS:
+        try:
+            r = session.get(base + path, timeout=3.8, allow_redirects=True)
+            t = r.text.lower()
+            if f'action="{path}"' in t or f"action='{path}'" in t:
+                has_sms = True; reasons.append("SMS"); break
+            if "authorization required" in t and "sms" in path:
+                has_sms = True; reasons.append("SMS"); break
+        except Exception:
+            continue
+    return {"ip": ip, "port": port, "title": title, "reasons": reasons,
+            "has_sms": has_sms, "line": f"{ip}:{port} | {title} | {' + '.join(reasons)}"}
+
+def _luci_scan_sync(jid, targets, timeout, threads):
+    job = LUCI_SCAN_JOBS[jid]
+    with ThreadPoolExecutor(max_workers=threads) as ex:
+        futs = {ex.submit(_luci_check_router, t, timeout): t for t in targets}
+        for fut in as_completed(futs):
+            if job.get("status") == "stopped":
+                for f in futs: f.cancel()
+                break
+            try:
+                res = fut.result()
+                if res:
+                    job["results"].append(res)
+                    if res.get("has_sms"):
+                        job["sms_count"] = job.get("sms_count", 0) + 1
+                    _save_luci_scan()
+            except Exception:
+                pass
+            job["done"] += 1
+
+async def _run_luci_scan(jid, targets, timeout, threads):
+    try:
+        await asyncio.to_thread(_luci_scan_sync, jid, targets, timeout, threads)
+    except Exception as e:
+        LUCI_SCAN_JOBS[jid]["error"] = str(e)[:200]
+        LUCI_SCAN_JOBS[jid]["status"] = "error"
+        _save_luci_scan(); return
+    if LUCI_SCAN_JOBS[jid].get("status") != "stopped":
+        LUCI_SCAN_JOBS[jid]["status"] = "completed"
+    _save_luci_scan()
+
+@app.post("/start-luci-scan")
+async def start_luci_scan(
+    file: UploadFile = File(...),
+    ports_file: UploadFile = File(None),
+    timeout: float = Form(4.5),
+    threads: int = Form(30),
+):
+    raw = await file.read()
+    lines = [ln.strip() for ln in raw.decode("utf-8","ignore").splitlines() if ln.strip() and not ln.startswith("#")]
+    if not lines: raise HTTPException(400, "Empty IPs file")
+    ip_only = []
+    ip_with_port = []
+    for line in lines:
+        if "/" in line:
+            try:
+                net = ipaddress.ip_network(line, strict=False)
+                ip_only.extend(str(ip) for ip in net.hosts())
+            except Exception: pass
+        elif "-" in line and "." in line and ":" not in line:
+            try:
+                parts = line.split("-")
+                if len(parts) == 2:
+                    start_ip = ipaddress.ip_address(parts[0].strip())
+                    end_str = parts[1].strip()
+                    if "." in end_str:
+                        end_ip = ipaddress.ip_address(end_str)
+                    else:
+                        last_oct = str(start_ip).rsplit(".", 1)[0]
+                        end_ip = ipaddress.ip_address(f"{last_oct}.{end_str}")
+                    for ip_int in range(int(start_ip), int(end_ip)+1):
+                        ip_only.append(str(ipaddress.ip_address(ip_int)))
+            except Exception: pass
+        elif ":" in line:
+            ip_with_port.append(line)
+        else:
+            ip_only.append(line)
+    ports = []
+    if ports_file and ports_file.filename:
+        praw = await ports_file.read()
+        plines = [ln.strip() for ln in praw.decode("utf-8","ignore").splitlines() if ln.strip() and not ln.startswith("#")]
+        for p in plines:
+            for pp in p.replace(",", " ").split():
+                try:
+                    pn = int(pp)
+                    if 1 <= pn <= 65535: ports.append(pn)
+                except Exception: pass
+        if not ports:
+            raise HTTPException(400, "No valid ports in ports file")
+    targets = list(ip_with_port)
+    if ports:
+        for ip in ip_only:
+            for port in ports:
+                targets.append(f"{ip}:{port}")
+    else:
+        for ip in ip_only:
+            targets.append(f"{ip}:80")
+    if not targets:
+        raise HTTPException(400, "No valid targets")
+    timeout = max(1.0, min(timeout, 30.0))
+    threads = max(1, min(threads, 100))
+    jid = str(uuid.uuid4())[:8]
+    LUCI_SCAN_JOBS[jid] = {"status":"running","total":len(targets),"done":0,"results":[],"sms_count":0,
+                           "timeout":timeout,"threads":threads,"created_at":datetime.utcnow().isoformat()}
+    _save_luci_scan()
+    asyncio.create_task(_run_luci_scan(jid, targets, timeout, threads))
+    return {"job_id": jid, "total": len(targets)}
+
+@app.get("/status-luci-scan/{jid}")
+async def status_luci_scan(jid: str):
+    if jid not in LUCI_SCAN_JOBS: raise HTTPException(404)
+    j = LUCI_SCAN_JOBS[jid]
+    return {"status":j.get("status",""),"total":j.get("total",0),"done":j.get("done",0),
+            "found_count":len(j.get("results",[])),"sms_count":j.get("sms_count",0),
+            "results":j.get("results",[])[-50:]}
+
+@app.post("/stop-luci-scan/{jid}")
+async def stop_luci_scan(jid: str):
+    if jid not in LUCI_SCAN_JOBS: raise HTTPException(404)
+    j = LUCI_SCAN_JOBS[jid]
+    if j.get("status") in ("completed","error"): return {"ok": False}
+    j["status"] = "stopped"; _save_luci_scan()
+    return {"ok": True, "done": j.get("done",0)}
+
+@app.get("/download-luci-scan/{jid}")
+async def download_luci_scan(jid: str):
+    if jid not in LUCI_SCAN_JOBS: raise HTTPException(404)
+    lines = [r.get("line","") for r in LUCI_SCAN_JOBS[jid].get("results",[]) if r.get("line")]
+    if not lines: raise HTTPException(400, "No results")
+    content = "\n".join(lines) + "\n"
+    return StreamingResponse(iter([content]), media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="luci_scan_{jid}.txt"'})
+
+@app.get("/luci-scan-jobs")
+async def luci_scan_jobs():
+    items = [{"job_id":k,"status":v.get("status",""),"total":v.get("total",0),"done":v.get("done",0),
+              "found_count":len(v.get("results",[])),"sms_count":v.get("sms_count",0),
+              "created_at":v.get("created_at","")} for k,v in LUCI_SCAN_JOBS.items()]
+    items.sort(key=lambda x: x.get("created_at",""), reverse=True)
+    return {"jobs": items}
 
 if __name__ == "__main__":
     import uvicorn
