@@ -1,5 +1,9 @@
 import ipaddress
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+import urllib3
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import asyncio, base64, csv, io, json, os, socket, tempfile, uuid
 from datetime import datetime
@@ -40,6 +44,9 @@ def _save_url_shot(): _save(os.path.join(BASE_TMP, "url_shot_jobs.json"), URL_SH
 LUCI_SCAN_JOBS = _load(os.path.join(BASE_TMP, "luci_scan_jobs.json"))
 def _save_luci_scan(): _save(os.path.join(BASE_TMP, "luci_scan_jobs.json"), LUCI_SCAN_JOBS)
 
+BCS_SCAN_JOBS = _load(os.path.join(BASE_TMP, "bcs_scan_jobs.json"))
+def _save_bcs_scan(): _save(os.path.join(BASE_TMP, "bcs_scan_jobs.json"), BCS_SCAN_JOBS)
+
 
 
 for _jid, _job in list(ROUTER_JOBS.items()):
@@ -76,6 +83,7 @@ body{font-family:Cairo,sans-serif;background:#0b0f19;color:#f3f4f6;margin:0;padd
 .header h1{font-size:28px;margin:0;background:linear-gradient(to right,#0ea5e9,#8b5cf6);-webkit-background-clip:text;-webkit-text-fill-color:transparent}
 .tabs{display:flex;gap:10px;margin-bottom:20px;overflow-x:auto;padding-bottom:5px}
 .tab-btn{background:rgba(17,24,39,.7);border:1px solid rgba(255,255,255,.08);color:#9ca3af;padding:12px 24px;border-radius:12px;cursor:pointer;font-family:inherit;font-weight:600;font-size:15px;white-space:nowrap;flex:1}
+.tab-btn.bcs.active{background:rgba(245,158,11,.15);border-color:#f59e0b;color:#f59e0b}
 .tab-btn.active{background:rgba(139,92,246,.15);border-color:#8b5cf6;color:#8b5cf6}
 .tab-btn.insp.active{background:rgba(16,185,129,.15);border-color:#10b981;color:#10b981}
 .tab-btn.luci.active{background:rgba(6,182,212,.15);border-color:#06b6d4;color:#06b6d4}
@@ -121,6 +129,7 @@ td{padding:10px;border-bottom:1px solid rgba(255,255,255,.08)}
 <button class="tab-btn active" onclick="switchTab('tab-moxa',this)">🔐 Moxa</button>
 <button class="tab-btn insp" onclick="switchTab('tab-insp',this)">🕵️ Inspector</button>
 <button class="tab-btn luci" onclick="switchTab('tab-luci-scan',this)">📶 LuCI Scan</button>
+<button class="tab-btn bcs" onclick="switchTab('tab-bcs-scan',this)">🔧 BCS SCAN</button>
 </div>
 
 <div id="tab-moxa" class="card active">
@@ -322,6 +331,40 @@ td{padding:10px;border-bottom:1px solid rgba(255,255,255,.08)}
 <a id="luciScanDownloadLink" class="download-link" href="#" style="display:none;margin-bottom:15px">📥 Download TXT</a>
 <div class="table-container"><table id="luciScanTable">
 <thead><tr><th>#</th><th>Target</th><th>Title</th><th>Reasons</th><th>SMS</th></tr></thead>
+<tbody></tbody></table></div>
+</div>
+</div>
+
+<div id="tab-bcs-scan" class="card">
+<h2>🔧 BCS / Milesight Scanner</h2>
+<p style="color:#9ca3af;font-size:13px;margin-bottom:15px;">يكتشف Milesight / BCS (UR32/UR35/UR41/UR75/UF51) ويكتشف SMS تلقائياً.</p>
+<form id="bcsScanForm">
+<label>IPs file — IP، CIDR، أو IP range:</label>
+<input type="file" id="bcsScanFile" accept=".txt" required>
+<label>Ports file — اختياري (افتراضي: 80, 443):</label>
+<input type="file" id="bcsPortsFile" accept=".txt">
+<div class="grid-2">
+<div><label>Timeout (sec):</label><input type="number" id="bcsTimeout" value="4" min="1" max="30" required></div>
+<div><label>Threads:</label><input type="number" id="bcsThreads" value="50" min="1" max="100" required></div>
+</div>
+<div style="display:flex;gap:10px">
+<button type="submit" id="bcsScanBtn" class="btn btn-blue" style="flex:1">🚀 Start Scan</button>
+<button type="button" id="bcsScanStopBtn" class="btn btn-red" style="flex:1;display:none">⏹ Stop</button>
+</div>
+</form>
+<div class="status-box" id="bcsScanStatus"></div>
+<div id="bcsScanResults" style="display:none">
+<div class="progress-wrap"><div class="progress-bar" id="bcsScanProgressBar" style="width:0%"></div></div>
+<p id="bcsScanProgress" style="font-size:13px;color:#9ca3af;margin:8px 0"></p>
+<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:15px">
+<span class="badge badge-success" id="bcsFoundBadge">🔧 Found: 0</span>
+<span class="badge badge-success" id="bcsSmsBadge">📱 SMS: 0</span>
+<span class="badge" style="background:rgba(255,255,255,.1);color:#9ca3af" id="bcsDoneBadge">✅ Done: 0</span>
+</div>
+<a id="bcsDownloadAllLink" class="download-link" href="#" style="display:none;margin-bottom:8px">📥 Download All (TXT)</a>
+<a id="bcsDownloadSmsLink" class="download-link" href="#" style="display:none;margin-bottom:15px;background:rgba(245,158,11,.2);border-color:#f59e0b">📱 Download SMS-only (TXT)</a>
+<div class="table-container"><table id="bcsScanTable">
+<thead><tr><th>#</th><th>Target</th><th>Scheme</th><th>Model</th><th>OEM</th><th>Version</th><th>SMS</th></tr></thead>
 <tbody></tbody></table></div>
 </div>
 </div>
@@ -840,6 +883,97 @@ try{
     }catch(e){}
   })();
 }catch(e){ console.error('LuciScan:', e); }
+})();
+
+(function(){
+try{
+  var form = document.getElementById('bcsScanForm'); if(!form) return;
+  var btn = document.getElementById('bcsScanBtn');
+  var stopBtn = document.getElementById('bcsScanStopBtn');
+  var st = document.getElementById('bcsScanStatus');
+  var rc = document.getElementById('bcsScanResults');
+  var timer = null, current = null;
+  function esc(s){ if(!s) return ''; return String(s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+  stopBtn.addEventListener('click', async function(){
+    if(!current) return;
+    if(!confirm('Stop scanning?')) return;
+    try{ await fetch('/stop-bcs-scan/'+current, {method:'POST'}); st.textContent='Stopping...'; }catch(e){}
+  });
+  form.addEventListener('submit', async function(e){
+    e.preventDefault();
+    btn.disabled = true; btn.textContent = '⏳ Uploading...';
+    st.style.display = 'block'; st.textContent = 'Uploading...';
+    var fd = new FormData();
+    fd.append('file', document.getElementById('bcsScanFile').files[0]);
+    var pf = document.getElementById('bcsPortsFile');
+    if(pf && pf.files && pf.files.length) fd.append('ports_file', pf.files[0]);
+    fd.append('timeout', document.getElementById('bcsTimeout').value);
+    fd.append('threads', document.getElementById('bcsThreads').value);
+    try{
+      var r = await fetch('/start-bcs-scan', {method:'POST', body:fd});
+      var d = await r.json();
+      if(!r.ok) throw new Error(d.detail || 'Error');
+      current = d.job_id; localStorage.setItem('bcsScanJob', d.job_id);
+      st.textContent = 'Scanning ' + d.total + ' targets...';
+      rc.style.display = 'block'; stopBtn.style.display = 'block';
+      btn.textContent = '⏳ Scanning...';
+      if(timer) clearInterval(timer);
+      timer = setInterval(poll, 2000); poll();
+    }catch(err){ st.textContent = 'Error: ' + err.message; btn.disabled = false; btn.textContent = '🚀 Start Scan'; }
+  });
+  async function poll(){
+    if(!current) return;
+    try{
+      var r = await fetch('/status-bcs-scan/' + current);
+      var d = await r.json();
+      if(d.detail){ clearInterval(timer); return; }
+      var pct = d.total ? Math.round(d.done/d.total*100) : 0;
+      document.getElementById('bcsScanProgressBar').style.width = pct + '%';
+      var etaTxt = '';
+      if(d.eta_seconds && d.rate_per_sec && d.status === 'running'){
+        var em = Math.floor(d.eta_seconds / 60);
+        var es = d.eta_seconds % 60;
+        etaTxt = ' | ' + d.rate_per_sec + '/s | ETA: ' + em + 'm ' + es + 's';
+      }
+      document.getElementById('bcsScanProgress').textContent = d.done + '/' + d.total + ' (' + pct + '%) - ' + d.status + etaTxt;
+      document.getElementById('bcsFoundBadge').textContent = '🔧 Found: ' + (d.found_count || 0);
+      document.getElementById('bcsSmsBadge').textContent = '📱 SMS: ' + (d.sms_count || 0);
+      document.getElementById('bcsDoneBadge').textContent = '✅ Done: ' + d.done;
+      var html = '';
+      (d.results || []).slice().reverse().forEach(function(x, i){
+        var smsB = x.has_sms ? '<span class="badge badge-success">📱 SMS</span>' : '<span class="badge badge-normal">-</span>';
+        html += '<tr><td>'+(i+1)+'</td><td dir="ltr">'+esc(x.ip)+':'+x.port+'</td><td dir="ltr">'+esc(x.scheme||'')+'</td><td dir="ltr">'+esc(x.model||'-')+'</td><td dir="ltr">'+esc(x.oem||'-')+'</td><td dir="ltr" style="font-size:11px">'+esc(x.rtver||'-')+'</td><td>'+smsB+'</td></tr>';
+      });
+      document.querySelector('#bcsScanTable tbody').innerHTML = html;
+      stopBtn.style.display = (d.status === 'running') ? 'block' : 'none';
+      if((d.found_count || 0) > 0){
+        var dlA = document.getElementById('bcsDownloadAllLink');
+        dlA.style.display = 'inline-block'; dlA.href = '/download-bcs-scan/' + current;
+        var dlS = document.getElementById('bcsDownloadSmsLink');
+        if((d.sms_count || 0) > 0){
+          dlS.style.display = 'inline-block'; dlS.href = '/download-bcs-scan/' + current + '?sms_only=1';
+        } else dlS.style.display = 'none';
+      }
+      if(d.status === 'completed' || d.status === 'stopped' || d.status === 'error'){
+        clearInterval(timer); btn.disabled = false; btn.textContent = '🚀 Start Scan'; stopBtn.style.display = 'none';
+      }
+    }catch(e){ console.error(e); }
+  }
+  (async function(){
+    try{
+      var jr = await fetch('/bcs-scan-jobs'); var jd = await jr.json();
+      var jobs = jd.jobs || [];
+      var saved = localStorage.getItem('bcsScanJob');
+      var active = jobs.find(function(j){ return j.status === 'running'; });
+      if(active) saved = active.job_id;
+      else if(!saved || !jobs.some(function(j){ return j.job_id === saved; })) saved = jobs.length ? jobs[0].job_id : null;
+      if(saved){
+        current = saved; localStorage.setItem('bcsScanJob', saved);
+        rc.style.display = 'block'; poll(); timer = setInterval(poll, 2000);
+      }
+    }catch(e){}
+  })();
+}catch(e){ console.error('BcsScan:', e); }
 })();
 </script>
 </body></html>'''
@@ -1656,6 +1790,227 @@ async def luci_scan_jobs():
     items = [{"job_id":k,"status":v.get("status",""),"total":v.get("total",0),"done":v.get("done",0),
               "found_count":len(v.get("results",[])),"sms_count":v.get("sms_count",0),
               "created_at":v.get("created_at","")} for k,v in LUCI_SCAN_JOBS.items()]
+    items.sort(key=lambda x: x.get("created_at",""), reverse=True)
+    return {"jobs": items}
+
+
+# ===== BCS / Milesight Scanner =====
+BCS_KNOWN_MODELS = {"UR32","UR32L","UR35","UR41","UR75","UR75S","UF51","UR32X","BCS","BCS-R4GDS"}
+BCS_KNOWN_OEM = {"4801","0000","0001","4800","4802"}
+BCS_KNOWN_PN = ("L04","L05","L07","L08","MS","UR")
+BCS_KNOWN_STRINGS = ["yruo","yruo_sms","yruo_status","yruo_port","BCS Router","Milesight","nowSupportModel","router_login_logo","oem4801","oem0000","32.3.4801","modem_status","SMS Send"]
+
+def _bcs_make_session():
+    import requests as _r
+    sess = _r.Session()
+    adapter = HTTPAdapter(max_retries=Retry(total=1, backoff_factor=0.15))
+    sess.mount("http://", adapter)
+    sess.mount("https://", adapter)
+    sess.headers.update({
+        "User-Agent": "Mozilla/5.0 (compatible; MilesightScanner/2.0)",
+        "X-Requested-With": "XMLHttpRequest",
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+    })
+    return sess
+
+def _bcs_is_milesight(data, text):
+    model = str(data.get("model","")).upper()
+    oem = str(data.get("oem",""))
+    rtver = str(data.get("rtver",""))
+    pn = str(data.get("pn","")).upper()
+    if any(m in model for m in BCS_KNOWN_MODELS): return True
+    if oem in BCS_KNOWN_OEM: return True
+    if any(pn.startswith(pr) for pr in BCS_KNOWN_PN): return True
+    if "4801" in rtver or "32.3." in rtver or "35." in rtver: return True
+    tl = text.lower()
+    if any(ss.lower() in tl for ss in BCS_KNOWN_STRINGS): return True
+    return False
+
+def _bcs_check_sms(sess, base, timeout):
+    try:
+        payload = {"id":99,"execute":1,"core":"yruo_sms","function":"query_outbox",
+                   "values":[{"base":"query_outbox","limit":1,"start":0}]}
+        r = sess.post(f"{base}/cgi", data=json.dumps(payload), timeout=timeout, verify=False)
+        body = r.text.lower()
+        if "yruo_sms" in body or "sms_" in body or "outbox" in body or "inbox" in body:
+            return True
+    except Exception: pass
+    try:
+        payload = {"id":4,"execute":1,"core":"yruo_status","function":"get","values":[{"base":"summary"}]}
+        r = sess.post(f"{base}/cgi", data=json.dumps(payload), timeout=timeout, verify=False)
+        body = r.text.lower()
+        if any(x in body for x in ["sms","modem_status",'"cell"',"cur_sim"]):
+            return True
+    except Exception: pass
+    try:
+        r = sess.get(f"{base}/login.html", timeout=timeout, verify=False)
+        if "yruo_sms" in r.text.lower() or "sms" in r.text.lower():
+            return True
+    except Exception: pass
+    return False
+
+def _bcs_probe(ip, port, timeout=4):
+    for scheme in ("http","https"):
+        base = f"{scheme}://{ip}:{port}"
+        try:
+            sess = _bcs_make_session()
+            sess.headers["Origin"] = base
+            sess.headers["Referer"] = f"{base}/login.html"
+            r = sess.post(f"{base}/islogin", timeout=timeout, verify=False)
+            if r.status_code != 200: continue
+            text = r.text
+            try: data = r.json()
+            except Exception: data = {}
+            if not _bcs_is_milesight(data, text): continue
+            has_sms = _bcs_check_sms(sess, base, timeout)
+            return {"ip": ip, "port": port, "scheme": scheme, "url": base,
+                    "model": data.get("model",""), "oem": data.get("oem",""),
+                    "rtver": data.get("rtver",""), "pn": data.get("pn",""),
+                    "has_sms": has_sms}
+        except Exception: continue
+    return None
+
+def _bcs_scan_sync(jid, targets, timeout, threads):
+    job = BCS_SCAN_JOBS[jid]
+    CHUNK_SIZE = 200
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    with ThreadPoolExecutor(max_workers=threads) as ex:
+        idx = 0; total = len(targets)
+        while idx < total:
+            if job.get("status") == "stopped": return
+            end_idx = min(idx + CHUNK_SIZE, total)
+            chunk_futs = {}
+            for i2 in range(idx, end_idx):
+                ip, port = targets[i2]
+                fut = ex.submit(_bcs_probe, ip, port, timeout)
+                chunk_futs[fut] = targets[i2]
+            for fut in as_completed(chunk_futs):
+                if job.get("status") == "stopped":
+                    for f in chunk_futs: f.cancel()
+                    return
+                try:
+                    res = fut.result()
+                    if res:
+                        job["results"].append(res)
+                        if res.get("has_sms"):
+                            job["sms_count"] = job.get("sms_count",0) + 1
+                except Exception: pass
+                job["done"] += 1
+            idx = end_idx
+            _save_bcs_scan()
+
+async def _run_bcs_scan(jid, targets, timeout, threads):
+    try:
+        await asyncio.to_thread(_bcs_scan_sync, jid, targets, timeout, threads)
+    except Exception as e:
+        BCS_SCAN_JOBS[jid]["error"] = str(e)[:200]
+        BCS_SCAN_JOBS[jid]["status"] = "error"
+        _save_bcs_scan(); return
+    if BCS_SCAN_JOBS[jid].get("status") != "stopped":
+        BCS_SCAN_JOBS[jid]["status"] = "completed"
+    _save_bcs_scan()
+
+@app.post("/start-bcs-scan")
+async def start_bcs_scan(file: UploadFile = File(...), ports_file: UploadFile = File(None), timeout: int = Form(4), threads: int = Form(50)):
+    raw = await file.read()
+    lines = [ln.strip() for ln in raw.decode("utf-8","ignore").splitlines() if ln.strip() and not ln.startswith("#")]
+    if not lines: raise HTTPException(400, "Empty IPs file")
+    ips = []
+    for line in lines:
+        if "/" in line:
+            try:
+                net = ipaddress.ip_network(line, strict=False)
+                ips.extend(str(ip) for ip in net.hosts())
+            except Exception: pass
+        elif "-" in line and "." in line and ":" not in line:
+            try:
+                parts = line.split("-")
+                if len(parts) == 2:
+                    s_ip = ipaddress.ip_address(parts[0].strip())
+                    e_str = parts[1].strip()
+                    if "." in e_str: e_ip = ipaddress.ip_address(e_str)
+                    else:
+                        last_oct = str(s_ip).rsplit(".",1)[0]
+                        e_ip = ipaddress.ip_address(f"{last_oct}.{e_str}")
+                    for ipi in range(int(s_ip), int(e_ip)+1):
+                        ips.append(str(ipaddress.ip_address(ipi)))
+            except Exception: pass
+        elif ":" in line:
+            ips.append(line.split(":")[0])
+        else:
+            ips.append(line)
+    ports = []
+    if ports_file and ports_file.filename:
+        praw = await ports_file.read()
+        plines = [ln.strip() for ln in praw.decode("utf-8","ignore").splitlines() if ln.strip() and not ln.startswith("#")]
+        for pp_line in plines:
+            for pp in pp_line.replace(","," ").split():
+                try:
+                    pn = int(pp)
+                    if 1 <= pn <= 65535: ports.append(pn)
+                except Exception: pass
+    if not ports: ports = [80, 443]
+    targets = [(ip, port) for ip in ips for port in ports]
+    if not targets: raise HTTPException(400, "No valid targets")
+    timeout = max(1, min(timeout, 30)); threads = max(1, min(threads, 100))
+    jid = str(uuid.uuid4())[:8]
+    BCS_SCAN_JOBS[jid] = {"status":"running","total":len(targets),"done":0,"results":[],
+        "sms_count":0,"timeout":timeout,"threads":threads,
+        "created_at":datetime.utcnow().isoformat(),
+        "started_at":datetime.utcnow().isoformat()}
+    _save_bcs_scan()
+    asyncio.create_task(_run_bcs_scan(jid, targets, timeout, threads))
+    return {"job_id": jid, "total": len(targets)}
+
+@app.get("/status-bcs-scan/{jid}")
+async def status_bcs_scan(jid: str):
+    if jid not in BCS_SCAN_JOBS: raise HTTPException(404)
+    j = BCS_SCAN_JOBS[jid]
+    eta = None; rate = None
+    if j.get("started_at") and j.get("done",0) > 0 and j.get("status") == "running":
+        try:
+            sd = datetime.fromisoformat(j["started_at"])
+            el = (datetime.utcnow() - sd).total_seconds()
+            if el > 0:
+                rate = j["done"] / el
+                if rate > 0: eta = int((j["total"] - j["done"]) / rate)
+        except Exception: pass
+    return {"status":j.get("status",""),"total":j.get("total",0),"done":j.get("done",0),
+            "found_count":len(j.get("results",[])),"sms_count":j.get("sms_count",0),
+            "eta_seconds":eta,"rate_per_sec":round(rate,2) if rate else None,
+            "results":j.get("results",[])[-50:]}
+
+@app.post("/stop-bcs-scan/{jid}")
+async def stop_bcs_scan(jid: str):
+    if jid not in BCS_SCAN_JOBS: raise HTTPException(404)
+    j = BCS_SCAN_JOBS[jid]
+    if j.get("status") in ("completed","error"): return {"ok": False}
+    j["status"] = "stopped"; _save_bcs_scan()
+    return {"ok": True, "done": j.get("done",0)}
+
+@app.get("/download-bcs-scan/{jid}")
+async def download_bcs_scan(jid: str, sms_only: int = 0):
+    if jid not in BCS_SCAN_JOBS: raise HTTPException(404)
+    results = BCS_SCAN_JOBS[jid].get("results",[])
+    lines = []
+    for r in results:
+        if sms_only and not r.get("has_sms"): continue
+        lines.append("%s:%s | %s | model=%s | oem=%s | ver=%s | SMS=%s" % (
+            r.get("ip",""), r.get("port",""), r.get("scheme",""),
+            r.get("model",""), r.get("oem",""), r.get("rtver",""),
+            r.get("has_sms", False)))
+    if not lines: raise HTTPException(400, "No results")
+    content = "\n".join(lines) + "\n"
+    fname = ("bcs_sms_%s.txt" % jid) if sms_only else ("bcs_all_%s.txt" % jid)
+    return StreamingResponse(iter([content]), media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="%s"' % fname})
+
+@app.get("/bcs-scan-jobs")
+async def bcs_scan_jobs():
+    items = [{"job_id":k,"status":v.get("status",""),"total":v.get("total",0),"done":v.get("done",0),
+              "found_count":len(v.get("results",[])),"sms_count":v.get("sms_count",0),
+              "created_at":v.get("created_at","")} for k,v in BCS_SCAN_JOBS.items()]
     items.sort(key=lambda x: x.get("created_at",""), reverse=True)
     return {"jobs": items}
 
