@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import asyncio, base64, csv, io, json, os, socket, tempfile, uuid
 from datetime import datetime
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
-from fastapi.responses import HTMLResponse, StreamingResponse, FileResponse
+from fastapi.responses import HTMLResponse, StreamingResponse, FileResponse, RedirectResponse, JSONResponse
 from playwright.async_api import async_playwright
 
 app = FastAPI(title="Renderotp")
@@ -47,6 +47,29 @@ def _save_luci_scan(): _save(os.path.join(BASE_TMP, "luci_scan_jobs.json"), LUCI
 BCS_SCAN_JOBS = _load(os.path.join(BASE_TMP, "bcs_scan_jobs.json"))
 def _save_bcs_scan(): _save(os.path.join(BASE_TMP, "bcs_scan_jobs.json"), BCS_SCAN_JOBS)
 
+# ===== WOLF SCANNER (Sniffing Wolf) =====
+try:
+    from fingerprints import match_fingerprints as _wolf_match_fp, FINGERPRINTS as _WOLF_FP_DB
+    _WOLF_FP_AVAILABLE = True
+except ImportError:
+    _wolf_match_fp = None
+    _WOLF_FP_DB = {}
+    _WOLF_FP_AVAILABLE = False
+
+WOLF_SCAN_JOBS = _load(os.path.join(BASE_TMP, "wolf_scan_jobs.json"))
+def _save_wolf_scan(): _save(os.path.join(BASE_TMP, "wolf_scan_jobs.json"), WOLF_SCAN_JOBS)
+
+for _wjid, _wjob in list(WOLF_SCAN_JOBS.items()):
+    if _wjob.get("status") == "running":
+        _wjob["status"] = "stopped"
+        _wjob["error"] = "interrupted by restart"
+_save_wolf_scan()
+
+WOLF_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+WOLF_PATHS = ["/", "/cgi", "/login.html", "/index.html", "/cgi-bin/sms_send", "/api/sms/", "/rpc"]
+
+
+
 
 
 for _jid, _job in list(ROUTER_JOBS.items()):
@@ -72,64 +95,92 @@ INDEX_HTML = r'''<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Renderotp</title>
+<title>As3ad · Wolf Panel</title>
 <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700&display=swap" rel="stylesheet">
 <style>
-:root{--bg:#0b0f19;--card:rgba(17,24,39,.7);--border:rgba(255,255,255,.08);--text:#f3f4f6;--muted:#9ca3af;--blue:#0ea5e9;--purple:#8b5cf6;--green:#10b981}
+:root{
+  --bg-0:#050508;--bg-1:#0a0a12;--bg-2:#0d0d14;--bg-3:#13131c;
+  --border:rgba(0,255,157,.15);--border-2:rgba(255,255,255,.06);
+  --text:#e8e8ee;--text-dim:#a8a8b8;--muted:#5a5a6a;
+  --primary:#00ff9d;--primary-glow:rgba(0,255,157,.3);--primary-dim:rgba(0,255,157,.1);
+  --cyan:#22d3ee;--pink:#f472b6;--orange:#f59e0b;--red:#ff3860
+}
 *{box-sizing:border-box}
-body{font-family:Cairo,sans-serif;background:#0b0f19;color:#f3f4f6;margin:0;padding:20px;min-height:100vh}
-.container{width:100%;max-width:1100px;margin:0 auto}
-.header{text-align:center;margin-bottom:30px}
-.header h1{font-size:28px;margin:0;background:linear-gradient(to right,#0ea5e9,#8b5cf6);-webkit-background-clip:text;-webkit-text-fill-color:transparent}
-.tabs{display:flex;gap:10px;margin-bottom:20px;overflow-x:auto;padding-bottom:5px}
-.tab-btn{background:rgba(17,24,39,.7);border:1px solid rgba(255,255,255,.08);color:#9ca3af;padding:12px 24px;border-radius:12px;cursor:pointer;font-family:inherit;font-weight:600;font-size:15px;white-space:nowrap;flex:1}
-.tab-btn.bcs.active{background:rgba(245,158,11,.15);border-color:#f59e0b;color:#f59e0b}
-.tab-btn.active{background:rgba(139,92,246,.15);border-color:#8b5cf6;color:#8b5cf6}
-.tab-btn.insp.active{background:rgba(16,185,129,.15);border-color:#10b981;color:#10b981}
-.tab-btn.luci.active{background:rgba(6,182,212,.15);border-color:#06b6d4;color:#06b6d4}
-.sub-tabs{display:flex;gap:8px;margin-bottom:20px;background:rgba(0,0,0,.2);padding:5px;border-radius:12px}
-.sub-tab-btn{flex:1;padding:10px;background:transparent;border:none;color:#9ca3af;font-family:inherit;font-weight:600;cursor:pointer;border-radius:8px}
-.sub-tab-btn.active{background:rgba(139,92,246,.2);color:#fff}
-.card{background:rgba(17,24,39,.7);border:1px solid rgba(255,255,255,.08);border-radius:16px;padding:24px;margin-bottom:20px;display:none}
-.card.active{display:block}
-h2{font-size:18px;margin-top:0;margin-bottom:20px}
-label{display:block;margin-bottom:8px;color:#9ca3af;font-size:13px;font-weight:600}
+html,body{background:var(--bg-0);color:var(--text);font-family:'Cairo',sans-serif;min-height:100vh;margin:0;padding:0;overflow-x:hidden}
+body{padding:20px;background-image:linear-gradient(rgba(0,255,157,.02) 1px,transparent 1px),linear-gradient(90deg,rgba(0,255,157,.02) 1px,transparent 1px),radial-gradient(ellipse at 50% 0%,rgba(0,255,157,.06),transparent 50%),radial-gradient(ellipse at 100% 100%,rgba(34,211,238,.05),transparent 50%);background-size:40px 40px,40px 40px,100% 100%,100% 100%;background-attachment:fixed}
+.container{width:100%;max-width:1200px;margin:0 auto}
+.header{display:flex;align-items:center;justify-content:space-between;margin-bottom:30px;padding:20px 24px;background:rgba(13,13,20,.6);border:1px solid var(--border);border-radius:16px;backdrop-filter:blur(10px);box-shadow:0 0 30px rgba(0,255,157,.05)}
+.header h1{font-family:'JetBrains Mono',monospace;font-size:24px;font-weight:700;letter-spacing:2px;margin:0;background:linear-gradient(135deg,var(--primary),var(--cyan));-webkit-background-clip:text;-webkit-text-fill-color:transparent;text-shadow:0 0 30px var(--primary-glow)}
+.logout-btn{padding:8px 16px;background:rgba(255,56,96,.1);border:1px solid rgba(255,56,96,.3);color:#ff6b8a;border-radius:8px;text-decoration:none;font-size:13px;font-weight:600;font-family:'JetBrains Mono',monospace;transition:all .2s}
+.logout-btn:hover{background:rgba(255,56,96,.2);box-shadow:0 0 20px rgba(255,56,96,.3)}
+.tabs{display:flex;gap:8px;margin-bottom:20px;overflow-x:auto;padding-bottom:8px;scrollbar-width:thin}
+.tabs::-webkit-scrollbar{height:6px}
+.tabs::-webkit-scrollbar-thumb{background:var(--border);border-radius:3px}
+.tab-btn{padding:12px 20px;background:rgba(13,13,20,.6);border:1px solid var(--border-2);color:var(--text-dim);border-radius:12px;cursor:pointer;font-family:'Cairo',sans-serif;font-weight:600;font-size:14px;white-space:nowrap;transition:all .2s}
+.tab-btn:hover{background:rgba(13,13,20,.9);color:var(--text);border-color:var(--border)}
+.tab-btn.active{background:var(--primary-dim);border-color:var(--primary);color:var(--primary);box-shadow:0 0 20px var(--primary-glow)}
+.tab-btn.insp.active{background:rgba(16,185,129,.15);border-color:#10b981;color:#10b981;box-shadow:0 0 20px rgba(16,185,129,.3)}
+.tab-btn.luci.active{background:rgba(6,182,212,.15);border-color:#06b6d4;color:#06b6d4;box-shadow:0 0 20px rgba(6,182,212,.3)}
+.tab-btn.bcs.active{background:rgba(245,158,11,.15);border-color:#f59e0b;color:#f59e0b;box-shadow:0 0 20px rgba(245,158,11,.3)}
+.tab-btn.wolf.active{background:rgba(236,72,153,.15);border-color:#ec4899;color:#ec4899;box-shadow:0 0 20px rgba(236,72,153,.3)}
+.sub-tabs{display:flex;gap:4px;margin-bottom:20px;background:rgba(0,0,0,.3);padding:4px;border-radius:10px;border:1px solid var(--border-2)}
+.sub-tab-btn{flex:1;padding:10px;background:transparent;border:none;color:var(--muted);font-family:'Cairo',sans-serif;font-weight:600;font-size:13px;cursor:pointer;border-radius:6px;transition:all .2s}
+.sub-tab-btn:hover{color:var(--text-dim)}
+.sub-tab-btn.active{background:var(--primary-dim);color:var(--primary);box-shadow:0 0 15px var(--primary-glow)}
+.card{background:rgba(13,13,20,.7);backdrop-filter:blur(10px);border:1px solid var(--border);border-radius:16px;padding:24px;margin-bottom:20px;display:none;box-shadow:0 0 40px rgba(0,255,157,.03),inset 0 1px 0 rgba(255,255,255,.03)}
+.card.active{display:block;animation:slideUp .3s ease}
+@keyframes slideUp{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
+h2{font-family:'JetBrains Mono',monospace;font-size:16px;margin-top:0;margin-bottom:16px;color:var(--primary);letter-spacing:1px}
+label{display:block;margin-bottom:6px;color:var(--text-dim);font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.5px}
 input,button,textarea{font-family:inherit}
-input[type=text],input[type=number],input[type=password],input[type=file],textarea{width:100%;padding:12px;margin-bottom:16px;background:rgba(0,0,0,.3);border:1px solid rgba(255,255,255,.08);border-radius:10px;color:#f3f4f6;font-size:14px}
-.grid-3{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:15px}
-.grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:15px}
-.btn{width:100%;padding:14px;border:none;border-radius:10px;font-weight:700;font-size:16px;cursor:pointer}
-.btn:disabled{opacity:.6;cursor:not-allowed}
-.btn-blue{background:linear-gradient(135deg,#0ea5e9,#2563eb);color:#fff}
-.btn-purple{background:linear-gradient(135deg,#8b5cf6,#6d28d9);color:#fff}
-.btn-green{background:linear-gradient(135deg,#10b981,#059669);color:#fff}
-.btn-red{background:linear-gradient(135deg,#ef4444,#b91c1c);color:#fff}
-.status-box{padding:15px;background:rgba(0,0,0,.4);border-radius:10px;margin-top:15px;font-size:14px;display:none;border-right:4px solid #0ea5e9}
-.progress-wrap{height:6px;background:rgba(255,255,255,.1);border-radius:3px;margin:15px 0;overflow:hidden}
-.progress-bar{height:100%;width:0%;background:#0ea5e9;transition:width .3s}
-.progress-bar.purple{background:#8b5cf6}
-.table-container{max-height:420px;overflow-y:auto;margin-top:15px;border-radius:10px;border:1px solid rgba(255,255,255,.08)}
-table{width:100%;border-collapse:collapse;text-align:right;font-size:13px}
-th{background:rgba(0,0,0,.4);padding:12px;color:#9ca3af;position:sticky;top:0}
-td{padding:10px;border-bottom:1px solid rgba(255,255,255,.08)}
-.badge{padding:4px 10px;border-radius:20px;font-size:11px;font-weight:700}
-.badge-success{background:rgba(16,185,129,.2);color:#34d399}
-.badge-fail{background:rgba(239,68,68,.2);color:#f87171}
-.badge-normal{background:rgba(148,163,184,.2);color:#94a3b8}
-.download-link{display:inline-block;margin-top:15px;text-decoration:none;color:#fff;padding:10px 20px;background:rgba(16,185,129,.2);border:1px solid #10b981;border-radius:8px;font-size:14px;font-weight:600}
-.router-banner{padding:20px;background:rgba(16,185,129,.15);border:2px solid #10b981;border-radius:12px;text-align:center;margin-bottom:15px}
-.router-list{background:rgba(0,0,0,.3);padding:12px;border-radius:10px;font-family:monospace;font-size:12px;max-height:250px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;direction:ltr;text-align:left}
+input[type=text],input[type=number],input[type=password],input[type=file],textarea{width:100%;padding:11px 14px;margin-bottom:14px;background:rgba(0,0,0,.4);border:1px solid var(--border-2);border-radius:8px;color:var(--text);font-size:13px;font-family:'JetBrains Mono',monospace;transition:all .2s;outline:none}
+input:focus,textarea:focus{border-color:var(--primary);box-shadow:0 0 0 3px var(--primary-dim)}
+input::placeholder,textarea::placeholder{color:var(--muted)}
+.grid-3{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+.btn{width:100%;padding:12px;border:none;border-radius:8px;font-family:'JetBrains Mono',monospace;font-weight:700;font-size:13px;cursor:pointer;transition:all .2s;letter-spacing:1px;text-transform:uppercase}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.btn-blue{background:linear-gradient(135deg,#0ea5e9,#0284c7);color:#fff;box-shadow:0 0 20px rgba(14,165,233,.3)}
+.btn-blue:hover:not(:disabled){box-shadow:0 0 30px rgba(14,165,233,.6);transform:translateY(-1px)}
+.btn-purple{background:linear-gradient(135deg,#8b5cf6,#6d28d9);color:#fff;box-shadow:0 0 20px rgba(139,92,246,.3)}
+.btn-purple:hover:not(:disabled){box-shadow:0 0 30px rgba(139,92,246,.6);transform:translateY(-1px)}
+.btn-green{background:linear-gradient(135deg,#10b981,#059669);color:#fff;box-shadow:0 0 20px rgba(16,185,129,.3)}
+.btn-green:hover:not(:disabled){box-shadow:0 0 30px rgba(16,185,129,.6);transform:translateY(-1px)}
+.btn-red{background:linear-gradient(135deg,#ef4444,#b91c1c);color:#fff;box-shadow:0 0 20px rgba(239,68,68,.3)}
+.btn-red:hover:not(:disabled){box-shadow:0 0 30px rgba(239,68,68,.6);transform:translateY(-1px)}
+.status-box{padding:12px 14px;background:rgba(0,0,0,.4);border-radius:8px;margin-top:12px;font-size:13px;display:none;border-right:3px solid var(--primary);font-family:'JetBrains Mono',monospace;color:var(--text-dim)}
+.progress-wrap{height:6px;background:rgba(255,255,255,.05);border-radius:3px;margin:12px 0;overflow:hidden}
+.progress-bar{height:100%;width:0%;background:linear-gradient(90deg,var(--primary),var(--cyan));transition:width .3s ease;box-shadow:0 0 10px var(--primary-glow)}
+.progress-bar.purple{background:linear-gradient(90deg,#8b5cf6,#ec4899);box-shadow:0 0 10px rgba(139,92,246,.5)}
+.table-container{max-height:420px;overflow-y:auto;margin-top:12px;border-radius:10px;border:1px solid var(--border-2);background:rgba(0,0,0,.2)}
+table{width:100%;border-collapse:collapse;text-align:right;font-size:12px;font-family:'JetBrains Mono',monospace}
+th{background:rgba(0,0,0,.5);padding:10px 12px;color:var(--primary);position:sticky;top:0;font-weight:700;font-size:11px;text-transform:uppercase;letter-spacing:.5px;border-bottom:1px solid var(--border)}
+td{padding:8px 12px;border-bottom:1px solid var(--border-2);color:var(--text-dim)}
+tr:hover td{background:rgba(0,255,157,.03)}
+.badge{display:inline-block;padding:3px 8px;border-radius:12px;font-size:10px;font-weight:700;font-family:'JetBrains Mono',monospace}
+.badge-success{background:rgba(0,255,157,.15);color:var(--primary);border:1px solid rgba(0,255,157,.3)}
+.badge-fail{background:rgba(255,56,96,.15);color:#ff6b8a;border:1px solid rgba(255,56,96,.3)}
+.badge-normal{background:rgba(148,163,184,.15);color:#94a3b8;border:1px solid rgba(148,163,184,.3)}
+.download-link{display:inline-block;margin-top:12px;padding:8px 16px;background:rgba(0,255,157,.1);border:1px solid var(--primary);border-radius:8px;color:var(--primary);text-decoration:none;font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:700;letter-spacing:.5px;transition:all .2s}
+.download-link:hover{background:rgba(0,255,157,.2);box-shadow:0 0 20px var(--primary-glow)}
+.router-banner{padding:16px;background:rgba(0,255,157,.08);border:2px solid var(--primary);border-radius:12px;text-align:center;margin-bottom:12px;box-shadow:0 0 30px var(--primary-glow)}
+.router-list{background:rgba(0,0,0,.4);padding:12px;border-radius:10px;font-family:'JetBrains Mono',monospace;font-size:11px;max-height:250px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;direction:ltr;text-align:left;border:1px solid var(--border-2);color:var(--text-dim)}
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-track{background:rgba(0,0,0,.2)}
+::-webkit-scrollbar-thumb{background:var(--border);border-radius:4px}
+::-webkit-scrollbar-thumb:hover{background:var(--primary-dim)}
 </style>
 </head>
 <body>
 <div class="container">
-<div class="header"><h1>⚡ Renderotp</h1></div>
+<div class="header"><h1>🐺 AS3AD</h1><a href="/logout" class="logout-btn">Logout</a></div>
 
 <div class="tabs">
 <button class="tab-btn active" onclick="switchTab('tab-moxa',this)">🔐 Moxa</button>
 <button class="tab-btn insp" onclick="switchTab('tab-insp',this)">🕵️ Inspector</button>
 <button class="tab-btn luci" onclick="switchTab('tab-luci-scan',this)">📶 LuCI Scan</button>
 <button class="tab-btn bcs" onclick="switchTab('tab-bcs-scan',this)">🔧 BCS SCAN</button>
+<button class="tab-btn wolf" onclick="switchTab('tab-wolf-scan',this)">🐺 Wolf Scan</button>
 </div>
 
 <div id="tab-moxa" class="card active">
@@ -365,6 +416,43 @@ td{padding:10px;border-bottom:1px solid rgba(255,255,255,.08)}
 <a id="bcsDownloadSmsLink" class="download-link" href="#" style="display:none;margin-bottom:15px;background:rgba(245,158,11,.2);border-color:#f59e0b">📱 Download SMS-only (TXT)</a>
 <div class="table-container"><table id="bcsScanTable">
 <thead><tr><th>#</th><th>Target</th><th>Scheme</th><th>Model</th><th>OEM</th><th>Version</th><th>SMS</th></tr></thead>
+<tbody></tbody></table></div>
+</div>
+</div>
+
+<div id="tab-wolf-scan" class="card">
+<h2>🐺 Wolf Scanner — SMS-capable Cellular Routers</h2>
+<p style="color:#9ca3af;font-size:13px;margin-bottom:15px;">Milesight, Huawei CPE, Draytek, TP-Link, Netgear, Sierra, Peplink, Robustel, Zyxel, Advantech + 20 more</p>
+<form id="wolfScanForm">
+<label>IPs file (IP / CIDR / range):</label>
+<input type="file" id="wolfScanFile" accept=".txt" required>
+<label>Ports file (اختياري، افتراضي: 80, 443):</label>
+<input type="file" id="wolfPortsFile" accept=".txt">
+<div class="grid-3">
+<div><label>Timeout (sec):</label><input type="number" id="wolfTimeout" value="4" min="1" max="30" required></div>
+<div><label>Threads:</label><input type="number" id="wolfThreads" value="40" min="1" max="100" required></div>
+<div style="display:flex;align-items:flex-end;padding-bottom:16px;"><label style="margin:0;display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" id="wolfProbe" style="width:auto;margin:0;"><span>SMS Probe</span></label></div>
+</div>
+<div style="display:flex;gap:10px">
+<button type="submit" id="wolfScanBtn" class="btn btn-blue" style="flex:1">🚀 Start Scan</button>
+<button type="button" id="wolfScanStopBtn" class="btn btn-red" style="flex:1;display:none">⏹ Stop</button>
+</div>
+</form>
+<div class="status-box" id="wolfScanStatus"></div>
+<div id="wolfScanResults" style="display:none">
+<div class="progress-wrap"><div class="progress-bar" id="wolfScanProgressBar" style="width:0%"></div></div>
+<p id="wolfScanProgress" style="font-size:13px;color:#9ca3af;margin:8px 0"></p>
+<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:15px">
+<span class="badge badge-success" id="wolfFoundBadge">🐺 Found: 0</span>
+<span class="badge" style="background:rgba(255,255,255,.1);color:#9ca3af" id="wolfDoneBadge">✅ Done: 0</span>
+</div>
+<div id="wolfVendorSection" style="display:none;margin-bottom:15px">
+<h3 style="color:#9ca3af;font-size:14px;margin-bottom:8px;">📥 تحميل حسب النوع</h3>
+<a id="wolfDownloadAllLink" class="download-link" href="#" style="margin:4px;background:rgba(16,185,129,.2);border-color:#10b981">📥 All (TXT)</a>
+<div id="wolfVendorList" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px"></div>
+</div>
+<div class="table-container"><table id="wolfScanTable">
+<thead><tr><th>#</th><th>Target</th><th>Vendor</th><th>Score</th><th>Probe</th><th>Title</th></tr></thead>
 <tbody></tbody></table></div>
 </div>
 </div>
@@ -974,6 +1062,110 @@ try{
     }catch(e){}
   })();
 }catch(e){ console.error('BcsScan:', e); }
+})();
+
+(function(){
+try{
+  var form = document.getElementById('wolfScanForm'); if(!form) return;
+  var btn = document.getElementById('wolfScanBtn');
+  var stopBtn = document.getElementById('wolfScanStopBtn');
+  var st = document.getElementById('wolfScanStatus');
+  var rc = document.getElementById('wolfScanResults');
+  var timer = null, current = null;
+  function esc(s){ if(!s) return ''; return String(s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+  stopBtn.addEventListener('click', async function(){
+    if(!current) return;
+    if(!confirm('Stop scanning?')) return;
+    try{ await fetch('/stop-wolf-scan/'+current, {method:'POST'}); st.textContent='Stopping...'; }catch(e){}
+  });
+  form.addEventListener('submit', async function(e){
+    e.preventDefault();
+    btn.disabled = true; btn.textContent = '⏳ Uploading...';
+    st.style.display = 'block'; st.textContent = 'Uploading...';
+    var fd = new FormData();
+    fd.append('file', document.getElementById('wolfScanFile').files[0]);
+    var pf = document.getElementById('wolfPortsFile');
+    if(pf && pf.files && pf.files.length) fd.append('ports_file', pf.files[0]);
+    fd.append('timeout', document.getElementById('wolfTimeout').value);
+    fd.append('threads', document.getElementById('wolfThreads').value);
+    if(document.getElementById('wolfProbe').checked) fd.append('probe', 'true');
+    try{
+      var r = await fetch('/start-wolf-scan', {method:'POST', body:fd});
+      var d = await r.json();
+      if(!r.ok) throw new Error(d.detail || 'Error');
+      current = d.job_id; localStorage.setItem('wolfScanJob', d.job_id);
+      st.textContent = 'Scanning ' + d.total + ' targets...';
+      rc.style.display = 'block'; stopBtn.style.display = 'block';
+      btn.textContent = '⏳ Scanning...';
+      document.getElementById('wolfVendorSection').style.display = 'none';
+      document.getElementById('wolfVendorList').innerHTML = '';
+      if(timer) clearInterval(timer);
+      timer = setInterval(poll, 2000); poll();
+    }catch(err){ st.textContent = 'Error: ' + err.message; btn.disabled = false; btn.textContent = '🚀 Start Scan'; }
+  });
+  async function updateVendors(){
+    if(!current) return;
+    try{
+      var r = await fetch('/wolf-vendors/' + current);
+      var d = await r.json();
+      var vlist = d.vendors || [];
+      if(vlist.length === 0) return;
+      var html = '';
+      vlist.forEach(function(v){
+        html += '<a href="/download-wolf/' + current + '?vendor=' + encodeURIComponent(v.id) + '" class="download-link" style="margin:4px;background:rgba(236,72,153,.2);border-color:#ec4899;font-size:13px;padding:8px 14px">' + esc(v.name) + ' (' + v.count + ') 📥</a>';
+      });
+      document.getElementById('wolfVendorList').innerHTML = html;
+      document.getElementById('wolfVendorSection').style.display = 'block';
+      document.getElementById('wolfDownloadAllLink').href = '/download-wolf/' + current;
+    }catch(e){}
+  }
+  async function poll(){
+    if(!current) return;
+    try{
+      var r = await fetch('/status-wolf-scan/' + current);
+      var d = await r.json();
+      if(d.detail){ clearInterval(timer); return; }
+      var pct = d.total ? Math.round(d.done/d.total*100) : 0;
+      document.getElementById('wolfScanProgressBar').style.width = pct + '%';
+      var etaTxt = '';
+      if(d.eta_seconds && d.rate_per_sec && d.status === 'running'){
+        var em = Math.floor(d.eta_seconds / 60);
+        var es = d.eta_seconds % 60;
+        etaTxt = ' | ' + d.rate_per_sec + '/s | ETA: ' + em + 'm ' + es + 's';
+      }
+      document.getElementById('wolfScanProgress').textContent = d.done + '/' + d.total + ' (' + pct + '%) - ' + d.status + etaTxt;
+      document.getElementById('wolfFoundBadge').textContent = '🐺 Found: ' + (d.found_count || 0);
+      document.getElementById('wolfDoneBadge').textContent = '✅ Done: ' + d.done;
+      var html = '';
+      (d.results || []).slice().reverse().forEach(function(x, i){
+        var probeB = (x.probe && x.probe !== 'none') ? '<span class="badge badge-success">📱 '+esc(x.probe)+'</span>' : '<span class="badge badge-normal">-</span>';
+        var sc = x.score >= 150 ? '#2ecc71' : x.score >= 100 ? '#f39c12' : '#3498db';
+        html += '<tr><td>'+(i+1)+'</td><td dir="ltr">'+esc(x.ip)+':'+x.port+'</td><td dir="ltr">'+esc(x.vendor||'-')+'</td><td dir="ltr" style="color:'+sc+';font-weight:bold">'+x.score+'</td><td>'+probeB+'</td><td dir="ltr" style="font-size:11px">'+esc((x.title||'-').substring(0,40))+'</td></tr>';
+      });
+      document.querySelector('#wolfScanTable tbody').innerHTML = html;
+      stopBtn.style.display = (d.status === 'running') ? 'block' : 'none';
+      if((d.found_count || 0) > 0) updateVendors();
+      if(d.status === 'completed' || d.status === 'stopped' || d.status === 'error'){
+        clearInterval(timer); btn.disabled = false; btn.textContent = '🚀 Start Scan'; stopBtn.style.display = 'none';
+        updateVendors();
+      }
+    }catch(e){ console.error(e); }
+  }
+  (async function(){
+    try{
+      var jr = await fetch('/wolf-scan-jobs'); var jd = await jr.json();
+      var jobs = jd.jobs || [];
+      var saved = localStorage.getItem('wolfScanJob');
+      var active = jobs.find(function(j){ return j.status === 'running'; });
+      if(active) saved = active.job_id;
+      else if(!saved || !jobs.some(function(j){ return j.job_id === saved; })) saved = jobs.length ? jobs[0].job_id : null;
+      if(saved){
+        current = saved; localStorage.setItem('wolfScanJob', saved);
+        rc.style.display = 'block'; poll(); timer = setInterval(poll, 2000);
+      }
+    }catch(e){}
+  })();
+}catch(e){ console.error('WolfScan:', e); }
 })();
 </script>
 </body></html>'''
@@ -2013,6 +2205,339 @@ async def bcs_scan_jobs():
               "created_at":v.get("created_at","")} for k,v in BCS_SCAN_JOBS.items()]
     items.sort(key=lambda x: x.get("created_at",""), reverse=True)
     return {"jobs": items}
+
+
+def _wolf_make_session():
+    sess = requests.Session()
+    adapter = HTTPAdapter(max_retries=Retry(total=0), pool_connections=50, pool_maxsize=50)
+    sess.mount("http://", adapter)
+    sess.mount("https://", adapter)
+    sess.headers.update({"User-Agent": WOLF_UA, "Accept": "*/*", "Connection": "close"})
+    sess.verify = False
+    return sess
+
+def _wolf_check_target(ip, port, timeout=4):
+    if not _WOLF_FP_AVAILABLE: return []
+    results = []
+    session = _wolf_make_session()
+    protocols = ["https", "http"] if port in (443, 8443) else ["http", "https"]
+    for proto in protocols:
+        base = f"{proto}://{ip}:{port}"
+        for path in WOLF_PATHS:
+            url = base + path
+            try:
+                r = session.get(url, timeout=(2, timeout), allow_redirects=True)
+                text = r.text or ""
+                title = ""
+                low = text.lower()
+                if "<title>" in low:
+                    try:
+                        title = low.split("<title>")[1].split("</title>")[0][:100].strip()
+                    except Exception: pass
+                matches = _wolf_match_fp(text, dict(r.headers), title)
+                if matches and matches[0]["score"] >= 70:
+                    top = matches[0]
+                    results.append({"ip":ip,"port":port,"url":url,"status":r.status_code,
+                        "title":title[:80],"vendor":top["name"],"vendor_id":top["id"],
+                        "score":top["score"],"keywords":top["matched_keywords"],
+                        "server":r.headers.get("Server","N/A"),
+                        "notes":top.get("notes",""),"probe":None,
+                        "timestamp":datetime.utcnow().isoformat()})
+                    return results
+            except Exception: continue
+        if results: break
+    return results
+
+def _wolf_probe_sms(item, timeout=4):
+    session = _wolf_make_session()
+    ip, port = item["ip"], item["port"]
+    vid = item.get("vendor_id", "")
+    probes = []
+    if vid == "milesight":
+        for proto in ("http","https"):
+            try:
+                r = session.post(f"{proto}://{ip}:{port}/cgi",
+                    data='{"id":1,"execute":1,"core":"yruo_sms","function":"query_outbox"}',
+                    timeout=timeout, headers={"Content-Type":"application/x-www-form-urlencoded"})
+                if r.status_code == 200 and any(x in r.text.lower() for x in ("outbox","yruo","sms")):
+                    probes.append("milesight_cgi_open"); break
+            except Exception: pass
+    if vid == "huawei_cpe":
+        for proto in ("http","https"):
+            try:
+                r = session.get(f"{proto}://{ip}:{port}/api/webserver/SesTokInfo", timeout=timeout)
+                if r.status_code == 200 and any(x in r.text.lower() for x in ("tokinfo","session","<?xml")):
+                    probes.append("huawei_api_reachable"); break
+            except Exception: pass
+    if vid in ("draytek","tplink_lte"):
+        for proto in ("http","https"):
+            try:
+                r = session.get(f"{proto}://{ip}:{port}/cgi-bin/sms_send", timeout=timeout)
+                if r.status_code in (200,401,403):
+                    probes.append("sms_send_endpoint"); break
+            except Exception: pass
+    if vid == "netgear_lte":
+        for proto in ("http","https"):
+            try:
+                r = session.get(f"{proto}://{ip}:{port}/api/model.json", timeout=timeout)
+                if r.status_code == 200 and "sms" in r.text.lower():
+                    probes.append("netgear_sms_api"); break
+            except Exception: pass
+    return ",".join(probes) if probes else "none"
+
+def _wolf_scan_sync(jid, targets, timeout, threads, do_probe):
+    job = WOLF_SCAN_JOBS[jid]
+    CHUNK_SIZE = 200
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    with ThreadPoolExecutor(max_workers=threads) as ex:
+        idx = 0; total = len(targets)
+        while idx < total:
+            if job.get("status") == "stopped": return
+            end_idx = min(idx + CHUNK_SIZE, total)
+            chunk_futs = {}
+            for i2 in range(idx, end_idx):
+                ip, port = targets[i2]
+                chunk_futs[ex.submit(_wolf_check_target, ip, port, timeout)] = targets[i2]
+            for fut in as_completed(chunk_futs):
+                if job.get("status") == "stopped":
+                    for f in chunk_futs: f.cancel()
+                    return
+                try:
+                    results = fut.result()
+                    if results:
+                        for item in results:
+                            if do_probe:
+                                item["probe"] = _wolf_probe_sms(item, timeout)
+                            job["results"].append(item)
+                            if item.get("probe") and item["probe"] != "none":
+                                job["probe_count"] = job.get("probe_count", 0) + 1
+                except Exception: pass
+                job["done"] += 1
+            idx = end_idx
+            _save_wolf_scan()
+
+async def _run_wolf_scan(jid, targets, timeout, threads, do_probe):
+    try:
+        await asyncio.to_thread(_wolf_scan_sync, jid, targets, timeout, threads, do_probe)
+    except Exception as e:
+        WOLF_SCAN_JOBS[jid]["error"] = str(e)[:200]
+        WOLF_SCAN_JOBS[jid]["status"] = "error"; _save_wolf_scan(); return
+    if WOLF_SCAN_JOBS[jid].get("status") != "stopped":
+        WOLF_SCAN_JOBS[jid]["status"] = "completed"
+    _save_wolf_scan()
+
+@app.post("/start-wolf-scan")
+async def start_wolf_scan(file: UploadFile = File(...), ports_file: UploadFile = File(None), timeout: int = Form(4), threads: int = Form(40), probe: str = Form("false")):
+    if not _WOLF_FP_AVAILABLE:
+        raise HTTPException(400, "fingerprints.py not found on server")
+    raw = await file.read()
+    lines = [ln.strip() for ln in raw.decode("utf-8","ignore").splitlines() if ln.strip() and not ln.startswith("#")]
+    if not lines: raise HTTPException(400, "Empty IPs file")
+    ips = []
+    for line in lines:
+        if "/" in line:
+            try:
+                net = ipaddress.ip_network(line, strict=False)
+                ips.extend(str(ip) for ip in net.hosts())
+            except Exception: pass
+        elif "-" in line and "." in line and ":" not in line:
+            try:
+                parts = line.split("-")
+                if len(parts) == 2:
+                    s_ip = ipaddress.ip_address(parts[0].strip())
+                    e_str = parts[1].strip()
+                    if "." in e_str: e_ip = ipaddress.ip_address(e_str)
+                    else:
+                        lo = str(s_ip).rsplit(".",1)[0]
+                        e_ip = ipaddress.ip_address(f"{lo}.{e_str}")
+                    for ipi in range(int(s_ip), int(e_ip)+1):
+                        ips.append(str(ipaddress.ip_address(ipi)))
+            except Exception: pass
+        elif ":" in line: ips.append(line.split(":")[0])
+        else: ips.append(line)
+    ports = []
+    if ports_file and ports_file.filename:
+        praw = await ports_file.read()
+        for pl in [ln.strip() for ln in praw.decode("utf-8","ignore").splitlines() if ln.strip() and not ln.startswith("#")]:
+            for pp in pl.replace(","," ").split():
+                try:
+                    pn = int(pp)
+                    if 1 <= pn <= 65535: ports.append(pn)
+                except Exception: pass
+    if not ports: ports = [80, 443]
+    targets = [(ip, port) for ip in ips for port in ports]
+    if not targets: raise HTTPException(400, "No valid targets")
+    timeout = max(1, min(timeout, 30)); threads = max(1, min(threads, 100))
+    do_probe = str(probe).lower() in ("true","1","yes","on")
+    jid = str(uuid.uuid4())[:8]
+    WOLF_SCAN_JOBS[jid] = {"status":"running","total":len(targets),"done":0,
+        "results":[],"probe_count":0,"timeout":timeout,"threads":threads,"probe":do_probe,
+        "created_at":datetime.utcnow().isoformat(),"started_at":datetime.utcnow().isoformat()}
+    _save_wolf_scan()
+    asyncio.create_task(_run_wolf_scan(jid, targets, timeout, threads, do_probe))
+    return {"job_id": jid, "total": len(targets)}
+
+@app.get("/status-wolf-scan/{jid}")
+async def status_wolf_scan(jid: str):
+    if jid not in WOLF_SCAN_JOBS: raise HTTPException(404)
+    j = WOLF_SCAN_JOBS[jid]
+    eta = None; rate = None
+    if j.get("started_at") and j.get("done",0) > 0 and j.get("status") == "running":
+        try:
+            sd = datetime.fromisoformat(j["started_at"])
+            el = (datetime.utcnow() - sd).total_seconds()
+            if el > 0:
+                rate = j["done"] / el
+                if rate > 0: eta = int((j["total"] - j["done"]) / rate)
+        except Exception: pass
+    return {"status":j.get("status",""),"total":j.get("total",0),"done":j.get("done",0),
+            "found_count":len(j.get("results",[])),"probe_count":j.get("probe_count",0),
+            "eta_seconds":eta,"rate_per_sec":round(rate,2) if rate else None,
+            "results":j.get("results",[])[-50:]}
+
+@app.post("/stop-wolf-scan/{jid}")
+async def stop_wolf_scan(jid: str):
+    if jid not in WOLF_SCAN_JOBS: raise HTTPException(404)
+    j = WOLF_SCAN_JOBS[jid]
+    if j.get("status") in ("completed","error"): return {"ok": False}
+    j["status"] = "stopped"; _save_wolf_scan()
+    return {"ok": True, "done": j.get("done",0)}
+
+@app.get("/wolf-vendors/{jid}")
+async def wolf_vendors(jid: str):
+    if jid not in WOLF_SCAN_JOBS: raise HTTPException(404)
+    job = WOLF_SCAN_JOBS[jid]
+    vendors = {}
+    for r in job.get("results", []):
+        vid = r.get("vendor_id", "unknown")
+        vname = r.get("vendor", "Unknown")
+        if vid not in vendors:
+            vendors[vid] = {"id": vid, "name": vname, "count": 0}
+        vendors[vid]["count"] += 1
+    items = sorted(vendors.values(), key=lambda x: -x["count"])
+    return {"vendors": items}
+
+@app.get("/download-wolf/{jid}")
+async def download_wolf(jid: str, vendor: str = ""):
+    if jid not in WOLF_SCAN_JOBS: raise HTTPException(404)
+    job = WOLF_SCAN_JOBS[jid]
+    lines = []
+    for r in job.get("results", []):
+        if vendor and r.get("vendor_id") != vendor: continue
+        lines.append("%s:%s" % (r["ip"], r["port"]))
+    if not lines: raise HTTPException(400, "No results")
+    content = "\n".join(lines) + "\n"
+    fname = f"wolf_{vendor}_{jid}.txt" if vendor else f"wolf_all_{jid}.txt"
+    return StreamingResponse(iter([content]), media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+
+@app.get("/wolf-scan-jobs")
+async def wolf_scan_jobs():
+    items = [{"job_id":k,"status":v.get("status",""),"total":v.get("total",0),"done":v.get("done",0),
+              "found_count":len(v.get("results",[])),"probe_count":v.get("probe_count",0),
+              "created_at":v.get("created_at","")} for k,v in WOLF_SCAN_JOBS.items()]
+    items.sort(key=lambda x: x.get("created_at",""), reverse=True)
+    return {"jobs": items}
+
+
+# ===== AUTH (As3ad) =====
+AUTH_USER = "As3ad"
+AUTH_PASS = "As3ad"
+AUTH_TOKEN = "as3ad_wolf_panel_2026_secret_v1"
+AUTH_COOKIE = "as3ad_auth"
+API_PATH_PREFIXES = (
+    "start-", "status-", "next-", "stop-", "download-", "continue-",
+    "scan-all", "wolf-", "luci-scan", "bcs-scan", "moxa-", "range-",
+    "url-shot", "url-screenshot", "range-screenshot"
+)
+
+LOGIN_PAGE = """<!DOCTYPE html>
+<html dir="rtl" lang="ar">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>As3ad · Login</title>
+<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;900&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{height:100%;font-family:Cairo,sans-serif;background:#050508;color:#e8e8ee;overflow:hidden}
+body::before{content:'';position:fixed;inset:0;background-image:linear-gradient(rgba(0,255,157,.03) 1px,transparent 1px),linear-gradient(90deg,rgba(0,255,157,.03) 1px,transparent 1px);background-size:40px 40px;pointer-events:none;z-index:0}
+body::after{content:'';position:fixed;inset:0;background:radial-gradient(circle at 50% 50%,rgba(0,255,157,.08),transparent 60%);pointer-events:none;z-index:0}
+.login-wrap{position:relative;z-index:1;height:100%;display:flex;align-items:center;justify-content:center;padding:20px}
+.login-card{width:100%;max-width:420px;background:rgba(13,13,20,.85);backdrop-filter:blur(20px);border:1px solid rgba(0,255,157,.2);border-radius:20px;padding:40px 32px;box-shadow:0 0 60px rgba(0,255,157,.15),0 0 100px rgba(0,255,157,.05),inset 0 1px 0 rgba(255,255,255,.05);animation:slideIn .5s ease}
+@keyframes slideIn{from{opacity:0;transform:translateY(20px)}to{opacity:1;transform:translateY(0)}}
+.login-logo{text-align:center;margin-bottom:32px}
+.login-logo-icon{font-size:48px;margin-bottom:8px;display:block;filter:drop-shadow(0 0 20px #00ff9d)}
+.login-logo h1{font-family:'JetBrains Mono',monospace;font-size:28px;font-weight:700;background:linear-gradient(135deg,#00ff9d,#22d3ee);-webkit-background-clip:text;-webkit-text-fill-color:transparent;letter-spacing:2px;margin-bottom:4px}
+.login-logo p{color:#5a5a6a;font-size:12px;letter-spacing:3px;text-transform:uppercase;font-family:'JetBrains Mono',monospace}
+.login-field{margin-bottom:20px}
+.login-field label{display:block;color:#5a5a6a;font-size:12px;font-weight:600;margin-bottom:8px;text-transform:uppercase;letter-spacing:1px}
+.login-field input{width:100%;padding:14px 16px;background:rgba(0,0,0,.4);border:1px solid rgba(255,255,255,.08);border-radius:10px;color:#fff;font-size:15px;font-family:'JetBrains Mono',monospace;transition:all .2s;outline:none}
+.login-field input:focus{border-color:#00ff9d;box-shadow:0 0 0 3px rgba(0,255,157,.1);background:rgba(0,255,157,.02)}
+.login-field input::placeholder{color:#5a5a6a;opacity:.6}
+.login-btn{width:100%;padding:14px;background:linear-gradient(135deg,#00ff9d,#00cc7d);color:#000;border:none;border-radius:10px;font-family:'JetBrains Mono',monospace;font-size:14px;font-weight:700;letter-spacing:2px;cursor:pointer;margin-top:8px;transition:all .2s;box-shadow:0 0 30px rgba(0,255,157,.3)}
+.login-btn:hover{transform:translateY(-2px);box-shadow:0 0 40px rgba(0,255,157,.5)}
+.login-error{background:rgba(255,56,96,.15);border:1px solid rgba(255,56,96,.4);color:#ff6b8a;padding:10px 14px;border-radius:8px;font-size:13px;margin-bottom:16px;text-align:center}
+.login-footer{text-align:center;margin-top:24px;color:#5a5a6a;font-size:11px;font-family:'JetBrains Mono',monospace;letter-spacing:1px}
+</style>
+</head>
+<body>
+<div class="login-wrap">
+<div class="login-card">
+<div class="login-logo">
+<span class="login-logo-icon">🐺</span>
+<h1>AS3AD</h1>
+<p>Wolf Panel</p>
+</div>
+{ERROR_BLOCK}
+<form method="POST" action="/login">
+<div class="login-field">
+<label>Username</label>
+<input type="text" name="username" placeholder="Enter username" required autofocus autocomplete="off">
+</div>
+<div class="login-field">
+<label>Password</label>
+<input type="password" name="password" placeholder="Enter password" required autocomplete="off">
+</div>
+<button type="submit" class="login-btn">LOGIN</button>
+</form>
+<div class="login-footer">SECURED · As3ad Systems</div>
+</div>
+</div>
+</body>
+</html>"""
+
+@app.get("/login", response_class=HTMLResponse)
+async def login_page(error: str = ""):
+    err = '<div class="login-error">Invalid credentials</div>' if error else ''
+    return LOGIN_PAGE.replace("{ERROR_BLOCK}", err)
+
+@app.post("/login")
+async def login_post(username: str = Form(...), password: str = Form(...)):
+    if username == AUTH_USER and password == AUTH_PASS:
+        resp = RedirectResponse(url="/", status_code=303)
+        resp.set_cookie(AUTH_COOKIE, AUTH_TOKEN, httponly=True, samesite="lax", max_age=60*60*24*7, path="/")
+        return resp
+    return RedirectResponse(url="/login?error=1", status_code=303)
+
+@app.get("/logout")
+async def logout():
+    resp = RedirectResponse(url="/login", status_code=303)
+    resp.delete_cookie(AUTH_COOKIE, path="/")
+    return resp
+
+@app.middleware("http")
+async def as3ad_auth_middleware(request, call_next):
+    path = request.url.path
+    if path in ("/login", "/health", "/logout"):
+        return await call_next(request)
+    cookie = request.cookies.get(AUTH_COOKIE)
+    if cookie != AUTH_TOKEN:
+        p = path.lstrip("/")
+        if any(p.startswith(k) for k in API_PATH_PREFIXES):
+            return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+        return RedirectResponse("/login", status_code=303)
+    return await call_next(request)
 
 if __name__ == "__main__":
     import uvicorn
