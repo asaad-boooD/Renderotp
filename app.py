@@ -56,6 +56,12 @@ except ImportError:
     _WOLF_FP_DB = {}
     _WOLF_FP_AVAILABLE = False
 
+try:
+    from luci_moxa_bcs import try_creds_auto as _wolf_try_creds_auto
+    _WOLF_UNIFIED_OK = True
+except ImportError:
+    _WOLF_UNIFIED_OK = False
+
 WOLF_SCAN_JOBS = _load(os.path.join(BASE_TMP, "wolf_scan_jobs.json"))
 def _save_wolf_scan(): _save(os.path.join(BASE_TMP, "wolf_scan_jobs.json"), WOLF_SCAN_JOBS)
 
@@ -2309,29 +2315,9 @@ def _wolf_probe_sms(item, timeout=4):
 
 # ===== WOLF CREDENTIALS TESTER =====
 WOLF_CRED_DB = {
-    "milesight": {"method":"form","path":"/","uf":"username","pf":"password","creds":[("admin","password"),("admin","admin"),("admin","milesight")]},
-    "draytek": {"method":"form","path":"/cgi-bin/login","uf":"username","pf":"password","creds":[("admin","admin"),("admin","")]},
-    "tplink_lte": {"method":"form","path":"/","uf":"username","pf":"password","creds":[("admin","admin")]},
-    "tenda_4g": {"method":"form","path":"/login/Auth","uf":"username","pf":"password","creds":[("admin","admin")]},
-    "sierra": {"method":"form","path":"/login","uf":"username","pf":"password","creds":[("user","12345"),("admin","admin"),("sconsole","12345")]},
-    "peplink": {"method":"form","path":"/cgi-bin/MANGA/login.cgi","uf":"username","pf":"password","creds":[("admin","admin")]},
-    "robustel": {"method":"form","path":"/","uf":"username","pf":"password","creds":[("admin","admin"),("admin","robustel")]},
-    "zte_cpe": {"method":"form","path":"/","uf":"username","pf":"password","creds":[("admin","admin"),("admin","")]},
-    "glinet": {"method":"form","path":"/cgi-bin/luci","uf":"luci_username","pf":"luci_password","creds":[("root",""),("admin","goodlife")]},
-    "inhand": {"method":"form","path":"/","uf":"username","pf":"password","creds":[("adm","123456"),("admin","admin")]},
-    "fourfaith": {"method":"form","path":"/","uf":"username","pf":"password","creds":[("admin","admin"),("admin","")]},
-    "pusr": {"method":"form","path":"/","uf":"username","pf":"password","creds":[("admin","admin"),("admin","")]},
-    "multitech": {"method":"form","path":"/","uf":"username","pf":"password","creds":[("admin","admin"),("admin","")]},
-    "zyxel_lte": {"method":"form","path":"/login","uf":"username","pf":"password","creds":[("admin","1234"),("admin","admin")]},
-    "cudy": {"method":"form","path":"/cgi-bin/luci","uf":"luci_username","pf":"luci_password","creds":[("admin","admin")]},
-    "old_gprs_oem": {"method":"form","path":"/","uf":"username","pf":"password","creds":[("admin","admin"),("admin","")]},
-    "netgear_lte": {"method":"basic_auth","creds":[("admin","password"),("admin","admin")]},
-    "advantech": {"method":"basic_auth","creds":[("root","root"),("admin","admin")]},
-    "asus_4g": {"method":"basic_auth","creds":[("admin","admin")]},
-    "moxa": {"method":"skip","creds":[("admin","moxa")],"note":"needs MD5 nonce"},
-    "huawei_cpe": {"method":"skip","creds":[("admin","admin")],"note":"needs SHA256+token"},
-    "qtech": {"method":"skip","creds":[("admin","admin")],"note":"needs CSRF"},
-    "digi": {"method":"skip","creds":[("admin","admin")],"note":"needs special"},
+    "milesight": {"method":"skip","creds":[("admin","admin")],"note":"handled by luci_moxa_bcs (AES)"},
+    "moxa":      {"method":"skip","creds":[("admin","moxa")],"note":"handled by luci_moxa_bcs (MD5)"},
+    "luci":      {"method":"skip","creds":[("admin","admin")],"note":"handled by luci_moxa_bcs (form)"},
 }
 
 def _wolf_detect_login_success(resp, session):
@@ -2364,6 +2350,16 @@ def _wolf_detect_login_success(resp, session):
 
 def _wolf_try_creds(item, timeout=4):
     vid = item.get("vendor_id", "")
+    if _WOLF_UNIFIED_OK and vid in ("moxa", "milesight", "luci"):
+        try:
+            base = item.get("url", "") or f"http://{item['ip']}:{item['port']}"
+            result = _wolf_try_creds_auto(vid, base, timeout)
+            if result:
+                creds_str, _sess, _method = result
+                return {"tried": 1, "success": creds_str, "note": f"unified({vid})"}
+            return {"tried": 1, "success": None, "note": "unified failed"}
+        except Exception as e:
+            return {"tried": 1, "success": None, "note": f"unified error: {str(e)[:60]}"}
     cfg = WOLF_CRED_DB.get(vid)
     if not cfg: return {"tried": 0, "success": None, "note": "no creds in DB"}
     if cfg.get("method") == "skip":
