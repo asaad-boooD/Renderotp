@@ -186,7 +186,7 @@ tr:hover td{background:rgba(0,255,157,.03)}
 <button class="tab-btn insp" onclick="switchTab('tab-insp',this)">🕵️ Inspector</button>
 <button class="tab-btn luci" onclick="switchTab('tab-luci-scan',this)">📶 LuCI Scan</button>
 <button class="tab-btn bcs" onclick="switchTab('tab-bcs-scan',this)">🔧 BCS SCAN</button>
-<button class="tab-btn wolf" onclick="switchTab('tab-wolf-scan',this)">🐺 Wolf Scan</button>
+<button class="tab-btn wolf" onclick="switchTab('tab-wolf-scan',this)">🔎 Scanner</button>
 </div>
 
 <div id="tab-moxa" class="card active">
@@ -427,8 +427,8 @@ tr:hover td{background:rgba(0,255,157,.03)}
 </div>
 
 <div id="tab-wolf-scan" class="card">
-<h2>🐺 Wolf Scanner — SMS-capable Cellular Routers</h2>
-<p style="color:#9ca3af;font-size:13px;margin-bottom:15px;">Milesight, Huawei CPE, Draytek, TP-Link, Netgear, Sierra, Peplink, Robustel, Zyxel, Advantech + 20 more</p>
+<h2>🔎 Scanner — Detection Only</h2>
+<p style="color:#9ca3af;font-size:13px;margin-bottom:15px;">Milesight/BCS + LuCI + Moxa — نفس منطق التبويبات</p>
 <form id="wolfScanForm">
 <label>IPs file (IP / CIDR / range):</label>
 <input type="file" id="wolfScanFile" accept=".txt" required>
@@ -438,8 +438,8 @@ tr:hover td{background:rgba(0,255,157,.03)}
 <div><label>Timeout (sec):</label><input type="number" id="wolfTimeout" value="4" min="1" max="30" required></div>
 <div><label>Threads:</label><input type="number" id="wolfThreads" value="40" min="1" max="100" required></div>
 <div style="display:flex;flex-direction:column;align-items:flex-start;padding-bottom:8px;">
-<label style="margin:0 0 6px 0;display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="wolfProbe" style="width:auto;margin:0;"><span>SMS Probe</span></label>
-<label style="margin:0;display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="wolfCreds" style="width:auto;margin:0;"><span>Try Creds</span></label>
+<input type="hidden" id="wolfProbe" value="no">
+<input type="hidden" id="wolfCreds" value="no">
 </div>
 </div>
 <div style="display:flex;gap:10px">
@@ -452,7 +452,7 @@ tr:hover td{background:rgba(0,255,157,.03)}
 <div class="progress-wrap"><div class="progress-bar" id="wolfScanProgressBar" style="width:0%"></div></div>
 <p id="wolfScanProgress" style="font-size:13px;color:#9ca3af;margin:8px 0"></p>
 <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:15px">
-<span class="badge badge-success" id="wolfFoundBadge">🐺 Found: 0</span>
+<span class="badge badge-success" id="wolfFoundBadge">🔎 Found: 0</span>
 <span class="badge" style="background:rgba(34,211,238,.15);color:#22d3ee;border:1px solid rgba(34,211,238,.3)" id="wolfCredsBadge">🔑 Creds: 0</span>
 <span class="badge" style="background:rgba(255,255,255,.1);color:#9ca3af" id="wolfDoneBadge">✅ Done: 0</span>
 </div>
@@ -2351,8 +2351,8 @@ async def start_wolf_scan(file: UploadFile = File(...), ports_file: UploadFile =
     targets = [(ip, port) for ip in ips for port in ports]
     if not targets: raise HTTPException(400, "No valid targets")
     timeout = max(1, min(timeout, 30)); threads = max(1, min(threads, 100))
-    do_probe = str(probe).lower() in ("true","1","yes","on")
-    do_creds = str(try_creds).lower() in ("true","1","yes","on")
+    do_probe = False  # disabled — detection only
+    do_creds = False  # disabled — detection only
     jid = str(uuid.uuid4())[:8]
     WOLF_SCAN_JOBS[jid] = {"status":"running","total":len(targets),"done":0,
         "results":[],"probe_count":0,"creds_count":0,"timeout":timeout,"threads":threads,"probe":do_probe,"try_creds":do_creds,
@@ -2409,7 +2409,7 @@ async def download_wolf(jid: str, vendor: str = ""):
     lines = []
     for r in job.get("results", []):
         if vendor and r.get("vendor_id") != vendor: continue
-        lines.append("%s:%s" % (r["ip"], r["port"]))
+        lines.append("%s:%s | %s | %s" % (r["ip"], r["port"], r.get("vendor","?"), r.get("model","") or "-"))
     if not lines: raise HTTPException(400, "No results")
     content = "\n".join(lines) + "\n"
     fname = f"wolf_{vendor}_{jid}.txt" if vendor else f"wolf_all_{jid}.txt"
