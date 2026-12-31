@@ -2277,122 +2277,17 @@ def _wolf_check_target(ip, port, timeout=4):
     return results
 
 def _wolf_probe_sms(item, timeout=4):
-    session = _wolf_make_session()
-    ip, port = item["ip"], item["port"]
-    vid = item.get("vendor_id", "")
-    probes = []
-    if vid == "milesight":
-        for proto in ("http","https"):
-            try:
-                r = session.post(f"{proto}://{ip}:{port}/cgi",
-                    data='{"id":1,"execute":1,"core":"yruo_sms","function":"query_outbox"}',
-                    timeout=timeout, headers={"Content-Type":"application/x-www-form-urlencoded"})
-                if r.status_code == 200 and any(x in r.text.lower() for x in ("outbox","yruo","sms")):
-                    probes.append("milesight_cgi_open"); break
-            except Exception: pass
-    if vid == "huawei_cpe":
-        for proto in ("http","https"):
-            try:
-                r = session.get(f"{proto}://{ip}:{port}/api/webserver/SesTokInfo", timeout=timeout)
-                if r.status_code == 200 and any(x in r.text.lower() for x in ("tokinfo","session","<?xml")):
-                    probes.append("huawei_api_reachable"); break
-            except Exception: pass
-    if vid in ("draytek","tplink_lte"):
-        for proto in ("http","https"):
-            try:
-                r = session.get(f"{proto}://{ip}:{port}/cgi-bin/sms_send", timeout=timeout)
-                if r.status_code in (200,401,403):
-                    probes.append("sms_send_endpoint"); break
-            except Exception: pass
-    if vid == "netgear_lte":
-        for proto in ("http","https"):
-            try:
-                r = session.get(f"{proto}://{ip}:{port}/api/model.json", timeout=timeout)
-                if r.status_code == 200 and "sms" in r.text.lower():
-                    probes.append("netgear_sms_api"); break
-            except Exception: pass
-    return ",".join(probes) if probes else "none"
-
-# ===== WOLF CREDENTIALS TESTER =====
-WOLF_CRED_DB = {
-    "milesight": {"method":"skip","creds":[("admin","admin")],"note":"handled by luci_moxa_bcs (AES)"},
-    "moxa":      {"method":"skip","creds":[("admin","moxa")],"note":"handled by luci_moxa_bcs (MD5)"},
-    "luci":      {"method":"skip","creds":[("admin","admin")],"note":"handled by luci_moxa_bcs (form)"},
-}
-
-def _wolf_detect_login_success(resp, session):
-    low = (resp.text or "").lower()
-    if 'type="password"' in low or "type='password'" in low: return False
-    if 'name="password"' in low or "name='password'" in low: return False
-    if 'name="passwd"' in low or 'name="pass"' in low: return False
+    """SMS probe — delegates to vendor_handlers (matches original tabs' logic)."""
+    if not _WOLF_UNIFIED_OK:
+        return "none"
     try:
-        for c in session.cookies:
-            cn = c.name.lower()
-            if cn in ("session","sessionid","session_id","sid","auth","token","auth_token","login_token"):
-                return True
-    except Exception: pass
-    for mk in ('href="logout"', "href='/logout'", 'href="/logout"', "sign out", "log out", ">logout<"):
-        if mk in low: return True
-    ct = (resp.headers.get("Content-Type","") or "").lower()
-    if "json" in ct:
-        try:
-            j = resp.json()
-            if isinstance(j, dict):
-                if j.get("success") is True or j.get("status") == "ok" or j.get("result") == "success" or j.get("code") == 0:
-                    return True
-                if j.get("success") is False or j.get("status") == "fail":
-                    return False
-        except Exception: pass
-    url = (resp.url or "").lower()
-    if "/login" not in url and resp.status_code == 200 and len(resp.text or "") > 100:
-        return True
-    return False
-
-def _wolf_try_creds(item, timeout=4):
-    vid = item.get("vendor_id", "")
-    if _WOLF_UNIFIED_OK and vid in ("moxa", "milesight", "luci"):
-        try:
-            base = item.get("url", "") or f"http://{item['ip']}:{item['port']}"
-            result = _wolf_try_creds_auto(vid, base, timeout)
-            if result:
-                creds_str, _sess, _method = result
-                return {"tried": 1, "success": creds_str, "note": f"unified({vid})"}
-            return {"tried": 1, "success": None, "note": "unified failed"}
-        except Exception as e:
-            return {"tried": 1, "success": None, "note": f"unified error: {str(e)[:60]}"}
-    cfg = WOLF_CRED_DB.get(vid)
-    if not cfg: return {"tried": 0, "success": None, "note": "no creds in DB"}
-    if cfg.get("method") == "skip":
-        return {"tried": 0, "success": None, "note": cfg.get("note", "skipped")}
-    creds = cfg.get("creds", [])
-    if not creds: return {"tried": 0, "success": None, "note": "no creds"}
-    ip, port = item["ip"], item["port"]
-    proto = (item.get("url","http://") or "http://").split("://")[0] or "http"
-    base = f"{proto}://{ip}:{port}"
-    method = cfg.get("method", "form")
-    tried = 0
-    if method == "basic_auth":
-        for user, pwd in creds:
-            tried += 1
-            try:
-                sess = _wolf_make_session()
-                r = sess.get(base + "/", auth=(user, pwd), timeout=timeout, allow_redirects=True)
-                if r.status_code == 200 and 'type="password"' not in (r.text or "").lower():
-                    return {"tried": tried, "success": f"{user}/{pwd}", "note": "basic_auth"}
-            except Exception: continue
-        return {"tried": tried, "success": None, "note": "basic_auth failed"}
-    path = cfg.get("path", "/"); uf = cfg.get("uf","username"); pf = cfg.get("pf","password")
-    for user, pwd in creds:
-        tried += 1
-        try:
-            sess = _wolf_make_session()
-            sess.get(base + path, timeout=timeout, allow_redirects=True)
-            r = sess.post(base + path, data={uf: user, pf: pwd},
-                         timeout=timeout, allow_redirects=True, verify=False)
-            if _wolf_detect_login_success(r, sess):
-                return {"tried": tried, "success": f"{user}/{pwd}", "note": "form"}
-        except Exception: continue
-    return {"tried": tried, "success": None, "note": "form failed"}
+        from luci_moxa_bcs import check_sms_auto
+        vid = item.get("vendor_id", "")
+        base = item.get("url", "") or f"http://{item['ip']}:{item['port']}"
+        result = check_sms_auto(vid, base, timeout)
+        return result or "none"
+    except Exception as e:
+        return "none"
 
 
 def _wolf_scan_sync(jid, targets, timeout, threads, do_probe, do_creds=False):
