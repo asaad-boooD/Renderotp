@@ -2245,38 +2245,22 @@ def _wolf_make_session():
     return sess
 
 def _wolf_check_target(ip, port, timeout=4):
-    """Unified detection — uses same logic as original tabs (BCS JSON / LuCI / Moxa)."""
-    if not _WOLF_UNIFIED_OK:
-        return []
-    try:
-        from luci_moxa_bcs import unified_detect
-        schemes = ["https", "http"] if port in (443, 8443) else ["http", "https"]
-        for scheme in schemes:
-            base = f"{scheme}://{ip}:{port}"
-            try:
-                result = unified_detect(base, timeout)
-            except Exception:
-                continue
-            if result:
-                item = {
-                    "ip": ip, "port": port, "scheme": scheme, "url": base,
-                    "vendor": result.get("vendor_name",""),
-                    "vendor_id": result.get("vendor",""),
-                    "score": 100,
-                    "title": result.get("model","") or result.get("vendor_name",""),
-                    "keywords": [],
-                    "server": "",
-                    "notes": "",
-                    "probe": None,
-                    "model": result.get("model",""),
-                    "oem": result.get("oem",""),
-                    "rtver": result.get("rtver",""),
-                    "pn": result.get("pn",""),
-                    "timestamp": datetime.utcnow().isoformat(),
-                }
-                return [item]
-    except Exception:
-        pass
+    from wolf_scanner import detect_bcs, detect_luci, detect_moxa
+    schemes = ["https", "http"] if port in (443, 8443) else ["http", "https"]
+    for scheme in schemes:
+        base = f"{scheme}://{ip}:{port}"
+        try: bcs = detect_bcs(base, timeout)
+        except Exception: bcs = None
+        if bcs:
+            return [{"ip":ip,"port":port,"scheme":scheme,"url":base,"vendor_id":"milesight","vendor":"Milesight UR / BCS","score":100,"title":bcs.get("model","") or "Milesight","model":bcs.get("model",""),"oem":bcs.get("oem",""),"rtver":bcs.get("rtver",""),"pn":bcs.get("pn",""),"keywords":[],"server":"","notes":"","probe":None,"timestamp":datetime.utcnow().isoformat()}]
+        try:
+            if detect_luci(base, timeout):
+                return [{"ip":ip,"port":port,"scheme":scheme,"url":base,"vendor_id":"luci","vendor":"OpenWrt LuCI","score":100,"title":"LuCI","model":"","keywords":[],"server":"","notes":"","probe":None,"timestamp":datetime.utcnow().isoformat()}]
+        except Exception: pass
+        try:
+            if detect_moxa(base, timeout):
+                return [{"ip":ip,"port":port,"scheme":scheme,"url":base,"vendor_id":"moxa","vendor":"Moxa OnCell","score":100,"title":"Moxa OnCell","model":"","keywords":[],"server":"","notes":"","probe":None,"timestamp":datetime.utcnow().isoformat()}]
+        except Exception: pass
     return []
 
 
