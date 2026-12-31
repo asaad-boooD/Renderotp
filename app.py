@@ -453,17 +453,17 @@ tr:hover td{background:rgba(0,255,157,.03)}
 <p id="wolfScanProgress" style="font-size:13px;color:#9ca3af;margin:8px 0"></p>
 <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:15px">
 <span class="badge badge-success" id="wolfFoundBadge">🔎 Found: 0</span>
-<span class="badge" style="background:rgba(34,211,238,.15);color:#22d3ee;border:1px solid rgba(34,211,238,.3)" id="wolfCredsBadge">🔑 Creds: 0</span>
+
 <span class="badge" style="background:rgba(255,255,255,.1);color:#9ca3af" id="wolfDoneBadge">✅ Done: 0</span>
 </div>
 <div id="wolfVendorSection" style="display:none;margin-bottom:15px">
 <h3 style="color:#9ca3af;font-size:14px;margin-bottom:8px;">📥 تحميل حسب النوع</h3>
 <a id="wolfDownloadAllLink" class="download-link" href="#" style="margin:4px;background:rgba(16,185,129,.2);border-color:#10b981">📥 All (TXT)</a>
-<a id="wolfDownloadCredsLink" class="download-link" href="#" style="margin:4px;background:rgba(34,211,238,.2);border-color:#22d3ee;display:none">🔑 Creds (TXT)</a>
+
 <div id="wolfVendorList" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px"></div>
 </div>
 <div class="table-container"><table id="wolfScanTable">
-<thead><tr><th>#</th><th>Target</th><th>Vendor</th><th>Score</th><th>Probe</th><th>Creds</th><th>Title</th></tr></thead>
+<thead><tr><th>#</th><th>Target</th><th>Vendor</th><th>Model</th><th>Title</th></tr></thead>
 <tbody></tbody></table></div>
 </div>
 </div>
@@ -1147,7 +1147,7 @@ try{
       }
       document.getElementById('wolfScanProgress').textContent = d.done + '/' + d.total + ' (' + pct + '%) - ' + d.status + etaTxt;
       document.getElementById('wolfFoundBadge').textContent = '🐺 Found: ' + (d.found_count || 0);
-      document.getElementById('wolfCredsBadge').textContent = '🔑 Creds: ' + (d.creds_count || 0);
+      
       var credsDl = document.getElementById('wolfDownloadCredsLink');
       if(credsDl){
         if((d.creds_count || 0) > 0){
@@ -1160,15 +1160,8 @@ try{
       document.getElementById('wolfDoneBadge').textContent = '✅ Done: ' + d.done;
       var html = '';
       (d.results || []).slice().reverse().forEach(function(x, i){
-        var probeB = (x.probe && x.probe !== 'none') ? '<span class="badge badge-success">📱 '+esc(x.probe)+'</span>' : '<span class="badge badge-normal">-</span>';
-        var credsB = '<span class="badge badge-normal">-</span>';
-        if(x.creds && x.creds.success){
-          credsB = '<span class="badge badge-success">🔑 '+esc(x.creds.success)+'</span>';
-        } else if(x.creds && x.creds.note){
-          credsB = '<span class="badge badge-normal" title="'+esc(x.creds.note)+'">-</span>';
-        }
-        var sc = x.score >= 150 ? '#2ecc71' : x.score >= 100 ? '#f39c12' : '#3498db';
-        html += '<tr><td>'+(i+1)+'</td><td dir="ltr">'+esc(x.ip)+':'+x.port+'</td><td dir="ltr">'+esc(x.vendor||'-')+'</td><td dir="ltr" style="color:'+sc+';font-weight:bold">'+x.score+'</td><td>'+probeB+'</td><td>'+credsB+'</td><td dir="ltr" style="font-size:11px">'+esc((x.title||'-').substring(0,40))+'</td></tr>';
+        var model = x.model || x.title || '-';
+        html += '<tr><td>'+(i+1)+'</td><td dir="ltr">'+esc(x.ip)+':'+x.port+'</td><td dir="ltr">'+esc(x.vendor||'-')+'</td><td dir="ltr">'+esc(model)+'</td><td dir="ltr" style="font-size:11px">'+esc((x.title||'-').substring(0,40))+'</td></tr>';
       });
       document.querySelector('#wolfScanTable tbody').innerHTML = html;
       stopBtn.style.display = (d.status === 'running') ? 'block' : 'none';
@@ -2245,23 +2238,29 @@ def _wolf_make_session():
     return sess
 
 def _wolf_check_target(ip, port, timeout=4):
-    from wolf_scanner import detect_bcs, detect_luci, detect_moxa
-    schemes = ["https", "http"] if port in (443, 8443) else ["http", "https"]
-    for scheme in schemes:
-        base = f"{scheme}://{ip}:{port}"
-        try: bcs = detect_bcs(base, timeout)
-        except Exception: bcs = None
-        if bcs:
-            return [{"ip":ip,"port":port,"scheme":scheme,"url":base,"vendor_id":"milesight","vendor":"Milesight UR / BCS","score":100,"title":bcs.get("model","") or "Milesight","model":bcs.get("model",""),"oem":bcs.get("oem",""),"rtver":bcs.get("rtver",""),"pn":bcs.get("pn",""),"keywords":[],"server":"","notes":"","probe":None,"timestamp":datetime.utcnow().isoformat()}]
-        try:
-            if detect_luci(base, timeout):
-                return [{"ip":ip,"port":port,"scheme":scheme,"url":base,"vendor_id":"luci","vendor":"OpenWrt LuCI","score":100,"title":"LuCI","model":"","keywords":[],"server":"","notes":"","probe":None,"timestamp":datetime.utcnow().isoformat()}]
-        except Exception: pass
-        try:
-            if detect_moxa(base, timeout):
-                return [{"ip":ip,"port":port,"scheme":scheme,"url":base,"vendor_id":"moxa","vendor":"Moxa OnCell","score":100,"title":"Moxa OnCell","model":"","keywords":[],"server":"","notes":"","probe":None,"timestamp":datetime.utcnow().isoformat()}]
-        except Exception: pass
-    return []
+    from scanner_v3 import scan_target
+    try:
+        result = scan_target(ip, port, timeout)
+    except Exception:
+        return []
+    if not result: return []
+    return [{
+        "ip": ip, "port": port,
+        "scheme": result.get("scheme","http"),
+        "url": result.get("url",""),
+        "vendor_id": result.get("vendor_id",""),
+        "vendor": result.get("vendor",""),
+        "score": 100,
+        "title": result.get("title","") or result.get("model","") or result.get("vendor",""),
+        "model": result.get("model",""),
+        "oem": result.get("oem",""),
+        "rtver": result.get("rtver",""),
+        "pn": result.get("pn",""),
+        "reasons": result.get("reasons",[]),
+        "keywords": [], "server": "", "notes": "",
+        "probe": None,
+        "timestamp": datetime.utcnow().isoformat(),
+    }]
 
 
 def _wolf_scan_sync(jid, targets, timeout, threads, do_probe, do_creds=False):

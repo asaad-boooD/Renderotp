@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""scanner_v3 — Detection from original tabs (BCS SCAN + LuCI Scan + Moxa)"""
+import socket
+import requests
+import urllib3
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+# ===== BCS SCAN (exact) =====
+BCS_KNOWN_MODELS = {"UR32","UR32L","UR35","UR41","UR75","UR75S","UF51","UR32X","BCS","BCS-R4GDS"}
+BCS_KNOWN_OEM = {"4801","0000","0001","4800","4802"}
+BCS_KNOWN_PN = ("L04","L05","L07","L08","MS","UR")
+BCS_KNOWN_STRINGS = ["yruo","yruo_sms","yruo_status","yruo_port","BCS Router","Milesight","nowSupportModel","router_login_logo","oem4801","oem0000","32.3.4801","modem_status","SMS Send"]
+
+def _bcs_session():
+    sess = requests.Session()
+    sess.verify = False
+    sess.headers.update({
+        "User-Agent": "Mozilla/5.0 (compatible; MilesightScanner/2.0)",
+        "X-Requested-With": "XMLHttpRequest",
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+    })
+    return sess
+
+def _bcs_is_milesight(data, text):
+    model = str(data.get("model","")).upper()
+    oem = str(data.get("oem",""))
+    rtver = str(data.get("rtver",""))
+    pn = str(data.get("pn","")).upper()
+    if any(m in model for m in BCS_KNOWN_MODELS): return True
+    if oem in BCS_KNOWN_OEM: return True
+    if any(pn.startswith(pr) for pr in BCS_KNOWN_PN): return True
+    if "4801" in rtver or "32.3." in rtver or "35." in rtver: return True
+    tl = text.lower()
+    if any(ss.lower() in tl for ss in BCS_KNOWN_STRINGS): return True
+    return False
+
+def _bcs_probe(ip, port, timeout=4):
+    for scheme in ("http","https"):
+        base = f"{scheme}://{ip}:{port}"
+        try:
+            sess = _bcs_session()
+            sess.headers["Origin"] = base
+            sess.headers["Referer"] = f"{base}/login.html"
+            r = sess.post(f"{base}/islogin", timeout=timeout)
+            if r.status_code != 200: continue
+            text = r.text
+            try: data = r.json()
+            except Exception: data = {}
+            if not _bcs_is_milesight(data, text): continue
+            return {"vendor_id":"milesight","vendor":"Milesight UR / BCS","scheme":scheme,"url":base,
+                    "model":data.get("model",""),"oem":data.get("oem",""),"rtver":data.get("rtver",""),"pn":data.get("pn","")}
+        except Exception: continue
+    return None
+
+# ===== LuCI Scan (exact) =====
+LUCI_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Connection": "close",
+}
+
+def _luci_port_open(ip, port, timeout):
+    try:
+        with socket.create_connection((ip, port), timeout=timeout): return True
+    except Exception: return False
+
+def _luci_probe(ip, port, timeout=4):
+    if not _luci_port_open(ip, port, min(timeout, 2.8)): return None
+    scheme = "https" if port == 443 else "http"
+    base = f"{scheme}://{ip}:{port}"
+    session = requests.Session()
+    session.headers.update(LUCI_HEADERS)
+    session.verify = False
+    try:
+        r = session.get(f"{base}/cgi-bin/luci", timeout=timeout, allow_redirects=True)
+        if r.status_code not in (200, 302, 401, 403): return None
+        text = r.text or ""
+        low = text.lower()
+        title = ""
+        if "<title>" in low:
+            si = low.find("<title>") + 7
+            ei = low.find("</title>", si)
+            if ei > si: title = text[si:ei].strip()[:55]
+        is_target = False; reasons = []
+        if "luci_username" in low and "luci-static/bootstrap" in low:
+            is_target = True; reasons.append("luci-form")
+        if "cellular status" in low or ("cellular" in low and "strength" in low):
+            is_target = True; reasons.append("Cellular")
+        if "cell_router" in low: reasons.append("Cell_Router")
+        if "cm685" in low: reasons.append("CM685")
+        if not is_target: return None
+        return {"vendor_id":"luci","vendor":"OpenWrt LuCI","scheme":scheme,"url":base,
+                "title":title,"reasons":reasons,"model":"","oem":"","rtver":"","pn":""}
+    except Exception: return None
+
+# ===== Moxa OnCell (fingerprint only) =====
+MOXA_STRINGS = ["moxa oncell","oncell 3120","oncell g3150","oncell g3110","3120-lte"]
+
+def _moxa_probe(ip, port, timeout=4):
+    for scheme in ("http","https"):
+        base = f"{scheme}://{ip}:{port}"
+        try:
+            sess = requests.Session()
+            sess.verify = False
+            sess.headers.update({
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Connection": "close",
+            })
+            r = sess.get(f"{base}/Login.asp", timeout=timeout, allow_redirects=True)
+            if r.status_code != 200: continue
+            text = r.text or ""
+            low = text.lower()
+            title = ""
+            if "<title>" in low:
+                si = low.find("<title>") + 7
+                ei = low.find("</title>", si)
+                if ei > si: title = text[si:ei].strip()[:80]
+            is_moxa = False
+            if any(sig in low for sig in MOXA_STRINGS): is_moxa = True
+            if not is_moxa:
+                if 'name="username"' in low and 'name="password"' in low and 'name="submit"' in low:
+                    server = (r.headers.get("Server","") or "").lower()
+                    if "goahead" in server: is_moxa = True
+            if not is_moxa: continue
+            return {"vendor_id":"moxa","vendor":"Moxa OnCell","scheme":scheme,"url":base,
+                    "title":title,"model":"","oem":"","rtver":"","pn":""}
+        except Exception: continue
+    return None
+
+# ===== UNIFIED =====
+def scan_target(ip, port, timeout=4):
+    r = _bcs_probe(ip, port, timeout)
+    if r: return r
+    r = _luci_probe(ip, port, timeout)
+    if r: return r
+    r = _moxa_probe(ip, port, timeout)
+    if r: return r
+    return None
