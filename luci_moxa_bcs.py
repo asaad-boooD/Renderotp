@@ -75,16 +75,13 @@ def login_luci(base, session, user, pwd, timeout=4):
     return None
 
 CRED_LISTS = {
-    "moxa":     [
+    "moxa": [
         ("admin", "moxa"),
         ("admin", ""),
         ("admin", "admin"),
     ],
     "milesight": [
-        ("admin", "admin"),
-        ("admin", ""),
         ("admin", "password"),
-        ("admin", "milesight"),
     ],
     "luci": [
         ("admin", "admin"),
