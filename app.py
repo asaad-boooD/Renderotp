@@ -2245,49 +2245,39 @@ def _wolf_make_session():
     return sess
 
 def _wolf_check_target(ip, port, timeout=4):
-    if not _WOLF_FP_AVAILABLE: return []
-    results = []
-    session = _wolf_make_session()
-    protocols = ["https", "http"] if port in (443, 8443) else ["http", "https"]
-    for proto in protocols:
-        base = f"{proto}://{ip}:{port}"
-        for path in WOLF_PATHS:
-            url = base + path
-            try:
-                r = session.get(url, timeout=(2, timeout), allow_redirects=True)
-                text = r.text or ""
-                title = ""
-                low = text.lower()
-                if "<title>" in low:
-                    try:
-                        title = low.split("<title>")[1].split("</title>")[0][:100].strip()
-                    except Exception: pass
-                matches = _wolf_match_fp(text, dict(r.headers), title)
-                if matches and matches[0]["score"] >= 70:
-                    top = matches[0]
-                    results.append({"ip":ip,"port":port,"url":url,"status":r.status_code,
-                        "title":title[:80],"vendor":top["name"],"vendor_id":top["id"],
-                        "score":top["score"],"keywords":top["matched_keywords"],
-                        "server":r.headers.get("Server","N/A"),
-                        "notes":top.get("notes",""),"probe":None,
-                        "timestamp":datetime.utcnow().isoformat()})
-                    return results
-            except Exception: continue
-        if results: break
-    return results
-
-def _wolf_probe_sms(item, timeout=4):
-    """SMS probe — delegates to vendor_handlers (matches original tabs' logic)."""
+    """Unified detection — uses same logic as original tabs (BCS JSON / LuCI / Moxa)."""
     if not _WOLF_UNIFIED_OK:
-        return "none"
+        return []
     try:
-        from luci_moxa_bcs import check_sms_auto
-        vid = item.get("vendor_id", "")
-        base = item.get("url", "") or f"http://{item['ip']}:{item['port']}"
-        result = check_sms_auto(vid, base, timeout)
-        return result or "none"
-    except Exception as e:
-        return "none"
+        from luci_moxa_bcs import unified_detect
+        schemes = ["https", "http"] if port in (443, 8443) else ["http", "https"]
+        for scheme in schemes:
+            base = f"{scheme}://{ip}:{port}"
+            try:
+                result = unified_detect(base, timeout)
+            except Exception:
+                continue
+            if result:
+                item = {
+                    "ip": ip, "port": port, "scheme": scheme, "url": base,
+                    "vendor": result.get("vendor_name",""),
+                    "vendor_id": result.get("vendor",""),
+                    "score": 100,
+                    "title": result.get("model","") or result.get("vendor_name",""),
+                    "keywords": [],
+                    "server": "",
+                    "notes": "",
+                    "probe": None,
+                    "model": result.get("model",""),
+                    "oem": result.get("oem",""),
+                    "rtver": result.get("rtver",""),
+                    "pn": result.get("pn",""),
+                    "timestamp": datetime.utcnow().isoformat(),
+                }
+                return [item]
+    except Exception:
+        pass
+    return []
 
 
 def _wolf_scan_sync(jid, targets, timeout, threads, do_probe, do_creds=False):

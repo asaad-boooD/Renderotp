@@ -164,3 +164,82 @@ def check_sms_auto(vendor_id, base, timeout=4):
         return None
 
     return None
+
+
+# ===== DETECTION (نفس منطق التبويبات الأصلية) =====
+
+BCS_MODELS = {"UR32","UR32L","UR35","UR41","UR75","UR75S","UF51","UR32X","BCS","BCS-R4GDS"}
+BCS_OEMS = {"4801","0000","0001","4800","4802"}
+BCS_PN_PREFIX = ("L04","L05","L07","L08","MS","UR")
+
+def detect_bcs(base, timeout=4):
+    """POST /islogin → JSON parse (من BCS SCAN الأصلي). Returns dict or None."""
+    try:
+        s = _mk_session()
+        r = s.post(f"{base}/islogin", timeout=timeout, verify=False)
+        if r.status_code != 200: return None
+        try: data = r.json()
+        except: return None
+        if not isinstance(data, dict): return None
+        model = str(data.get("model","")).upper()
+        oem = str(data.get("oem",""))
+        rtver = str(data.get("rtver",""))
+        pn = str(data.get("pn","")).upper()
+        if any(m in model for m in BCS_MODELS): return data
+        if oem in BCS_OEMS: return data
+        if any(pn.startswith(p) for p in BCS_PN_PREFIX): return data
+        if "4801" in rtver or "32.3." in rtver or "35." in rtver: return data
+    except: pass
+    return None
+
+def detect_luci(base, timeout=4):
+    """GET /cgi-bin/luci → signatures (من LuCI Scan الأصلي). Returns True/False."""
+    try:
+        s = _mk_session()
+        r = s.get(f"{base}/cgi-bin/luci", timeout=timeout, allow_redirects=True, verify=False)
+        if r.status_code not in (200, 302, 401, 403): return False
+        text = (r.text or "").lower()
+        if "luci_username" in text and "luci-static/bootstrap" in text: return True
+        if "cellular status" in text or ("cellular" in text and "strength" in text): return True
+        if "cell_router" in text or "cm685" in text: return True
+        for c in s.cookies:
+            if "sysauth" in c.name.lower(): return True
+    except: pass
+    return False
+
+MOXA_DETECT_STRINGS = ["moxa oncell","oncell 3120","oncell g3150","oncell g3110","3120-lte"]
+
+def detect_moxa(base, timeout=4):
+    """GET /Login.asp → OnCell strings (من Moxa tab). Returns True/False."""
+    try:
+        s = _mk_session()
+        r = s.get(f"{base}/Login.asp", timeout=timeout, allow_redirects=True, verify=False)
+        if r.status_code != 200: return False
+        text = (r.text or "").lower()
+        if any(sig in text for sig in MOXA_DETECT_STRINGS): return True
+        if 'name="username"' in text and 'name="password"' in text and "oncell" in text: return True
+    except: pass
+    return False
+
+def unified_detect(base, timeout=4):
+    """Try all 3 vendors' detection in order. Returns dict or None.
+    Order: BCS (JSON fastest) → LuCI → Moxa (Login.asp).
+    """
+    # 1. BCS (POST /islogin → JSON)
+    bcs_data = detect_bcs(base, timeout)
+    if bcs_data:
+        return {
+            "vendor": "milesight",
+            "vendor_name": "Milesight UR / BCS",
+            "model": bcs_data.get("model",""),
+            "oem": bcs_data.get("oem",""),
+            "rtver": bcs_data.get("rtver",""),
+            "pn": bcs_data.get("pn",""),
+        }
+    # 2. LuCI (GET /cgi-bin/luci)
+    if detect_luci(base, timeout):
+        return {"vendor": "luci", "vendor_name": "OpenWrt LuCI"}
+    # 3. Moxa (GET /Login.asp)
+    if detect_moxa(base, timeout):
+        return {"vendor": "moxa", "vendor_name": "Moxa OnCell"}
+    return None
