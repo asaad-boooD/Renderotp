@@ -158,6 +158,13 @@ GENERIC_STRONG = [
 GENERIC_MEDIUM = [
     "lte", "4g", "3g", "cellular", "sms", "sim", "modem", "wwan",
 ]
+GENERIC_ALARM_EXCLUDE = [
+    "satel", "integra", "versa", "perfecta", "ethm-1",
+    "alarm", "control panel", "zone", "partition",
+    "dloadx", "int-gsm", "monitoring", "pco",
+    "paradox", "dsc ", "honeywell", "ajax",
+]
+
 GENERIC_ROUTER = [
     "login", "password", "admin", "router", "gateway",
     "wan", "lan", "dhcp", "wireless", "wifi",
@@ -190,36 +197,42 @@ def _generic_cellular_probe(ip, port, timeout=4):
                 if r.status_code != 200: continue
                 text = (r.text or "").lower()
                 if len(text) < 100: continue
+                # Exclude alarm panels (false positives)
+                if any(ex in text for ex in GENERIC_ALARM_EXCLUDE):
+                    continue
+                title_low = _extract_title(r.text).lower()
+                title_strong = [kw for kw in GENERIC_STRONG if kw in title_low]
+                title_medium = [kw for kw in GENERIC_MEDIUM if kw in title_low]
                 strong_hits = [kw for kw in GENERIC_STRONG if kw in text]
                 medium_hits = [kw for kw in GENERIC_MEDIUM if kw in text]
                 router_hits = [kw for kw in GENERIC_ROUTER if kw in text]
-                # Case A: strong cellular + at least 1 router indicator
+                # Very-specific keywords alone = strong signal
+                very_specific = [kw for kw in ("imsi","imei","iccid","apn") if kw in text]
+                if very_specific:
+                    return {"vendor_id":"generic_cellular","vendor":"Generic Cellular Router",
+                            "scheme":scheme,"url":base,"title":_extract_title(r.text),
+                            "model":"","oem":"","rtver":"","pn":"",
+                            "reasons":["very-specific:" + ",".join(very_specific[:3])]}
+                # Title cellular + router indicator = match
+                if (len(title_strong) >= 1 or len(title_medium) >= 2) and len(router_hits) >= 1:
+                    return {"vendor_id":"generic_cellular","vendor":"Generic Cellular Router",
+                            "scheme":scheme,"url":base,"title":_extract_title(r.text),
+                            "model":"","oem":"","rtver":"","pn":"",
+                            "reasons":["title-cellular:" + ",".join((title_strong or title_medium)[:3]),
+                                       "router:" + ",".join(router_hits[:2])]}
+                # Case A: strong + router
                 if len(strong_hits) >= 1 and len(router_hits) >= 1:
-                    return {
-                        "vendor_id": "generic_cellular",
-                        "vendor": "Generic Cellular Router",
-                        "scheme": scheme,
-                        "url": base,
-                        "title": _extract_title(r.text),
-                        "model": "",
-                        "oem": "",
-                        "rtver": "",
-                        "pn": "",
-                        "reasons": ["cellular:" + ",".join(strong_hits[:3]), "router:" + ",".join(router_hits[:3])],
-                    }
+                    return {"vendor_id":"generic_cellular","vendor":"Generic Cellular Router",
+                            "scheme":scheme,"url":base,"title":_extract_title(r.text),
+                            "model":"","oem":"","rtver":"","pn":"",
+                            "reasons":["cellular:" + ",".join(strong_hits[:3]),
+                                       "router:" + ",".join(router_hits[:3])]}
                 # Case B: 2+ medium + 2+ router
                 if len(medium_hits) >= 2 and len(router_hits) >= 2:
-                    return {
-                        "vendor_id": "generic_cellular",
-                        "vendor": "Generic Cellular Router",
-                        "scheme": scheme,
-                        "url": base,
-                        "title": _extract_title(r.text),
-                        "model": "",
-                        "oem": "",
-                        "rtver": "",
-                        "pn": "",
-                        "reasons": ["cellular:" + ",".join(medium_hits[:3]), "router:" + ",".join(router_hits[:3])],
-                    }
+                    return {"vendor_id":"generic_cellular","vendor":"Generic Cellular Router",
+                            "scheme":scheme,"url":base,"title":_extract_title(r.text),
+                            "model":"","oem":"","rtver":"","pn":"",
+                            "reasons":["cellular:" + ",".join(medium_hits[:3]),
+                                       "router:" + ",".join(router_hits[:3])]}
             except Exception: continue
     return None
