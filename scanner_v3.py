@@ -158,6 +158,8 @@ GENERIC_STRONG = [
 GENERIC_MEDIUM = [
     "lte", "4g", "3g", "cellular", "sms", "sim", "modem", "wwan",
 ]
+GENERIC_NOISE = ["animal","game","play","casino","porn","xxx","adult","news","blog","forum","wiki","shop","store","blog","article"]
+
 GENERIC_ALARM_EXCLUDE = [
     "satel", "integra", "versa", "perfecta", "ethm-1",
     "alarm", "control panel", "zone", "partition",
@@ -184,7 +186,7 @@ def _extract_title(html):
 def _generic_cellular_probe(ip, port, timeout=4):
     for scheme in ("http", "https"):
         base = f"{scheme}://{ip}:{port}"
-        for path in ("/", "/login.html", "/index.html", "/login"):
+        for path in ("/", "/login.html", "/index.html", "/login", "/admin"):
             try:
                 sess = requests.Session()
                 sess.verify = False
@@ -196,43 +198,61 @@ def _generic_cellular_probe(ip, port, timeout=4):
                 r = sess.get(f"{base}{path}", timeout=timeout, allow_redirects=True)
                 if r.status_code != 200: continue
                 text = (r.text or "").lower()
-                if len(text) < 100: continue
-                # Exclude alarm panels (false positives)
+                if len(text) < 200: continue
+                # ===== EXCLUSIONS =====
                 if any(ex in text for ex in GENERIC_ALARM_EXCLUDE):
                     continue
+                if any(ex in text[:800] for ex in GENERIC_NOISE):
+                    continue
+                # Must have a real login form (password field)
+                has_password_field = (
+                    'type="password"' in text or
+                    "type='password'" in text or
+                    'name="password"' in text or
+                    "name='password'" in text or
+                    'name="passwd"' in text
+                )
+                if not has_password_field:
+                    continue
+                # ===== ROUTER INDICATORS (must have 2+) =====
+                strong_router = ["router","gateway","admin","wan","firmware","apn","dhcp","wlan","wireless"]
+                router_hits = [kw for kw in strong_router if kw in text]
+                if len(router_hits) < 2:
+                    continue
+                # ===== CELLULAR SIGNALS =====
                 title_low = _extract_title(r.text).lower()
-                title_strong = [kw for kw in GENERIC_STRONG if kw in title_low]
-                title_medium = [kw for kw in GENERIC_MEDIUM if kw in title_low]
-                strong_hits = [kw for kw in GENERIC_STRONG if kw in text]
-                medium_hits = [kw for kw in GENERIC_MEDIUM if kw in text]
-                router_hits = [kw for kw in GENERIC_ROUTER if kw in text]
-                # Very-specific keywords alone = strong signal
-                very_specific = [kw for kw in ("imsi","imei","iccid","apn") if kw in text]
-                if very_specific:
+                very_specific = [kw for kw in ("imsi","imei","iccid") if kw in text]
+                strong_hits = [kw for kw in ("cellular router","lte router","4g router","3g router",
+                    "cellular status","sms inbox","sms outbox","sim card","sim status",
+                    "modem status","sms gateway","send sms","cellular signal") if kw in text]
+                medium_hits = [kw for kw in ("lte","4g","3g","cellular","sms","sim","modem","wwan") if kw in text]
+                title_strong = [kw for kw in ("cellular router","lte router","4g router","3g router",
+                    "sms gateway","cellular status") if kw in title_low]
+                title_medium = [kw for kw in ("lte","4g","3g","cellular","sms","sim","modem") if kw in title_low]
+                # ===== DECISION RULES =====
+                # Rule 1: very-specific (imsi/imei/iccid) + login + router
+                if len(very_specific) >= 1:
                     return {"vendor_id":"generic_cellular","vendor":"Generic Cellular Router",
                             "scheme":scheme,"url":base,"title":_extract_title(r.text),
                             "model":"","oem":"","rtver":"","pn":"",
                             "reasons":["very-specific:" + ",".join(very_specific[:3])]}
-                # Title cellular + router indicator = match
-                if (len(title_strong) >= 1 or len(title_medium) >= 2) and len(router_hits) >= 1:
+                # Rule 2: title_strong (cellular router/sms gateway in title) + login + router
+                if len(title_strong) >= 1:
                     return {"vendor_id":"generic_cellular","vendor":"Generic Cellular Router",
                             "scheme":scheme,"url":base,"title":_extract_title(r.text),
                             "model":"","oem":"","rtver":"","pn":"",
-                            "reasons":["title-cellular:" + ",".join((title_strong or title_medium)[:3]),
-                                       "router:" + ",".join(router_hits[:2])]}
-                # Case A: strong + router
-                if len(strong_hits) >= 1 and len(router_hits) >= 1:
+                            "reasons":["title-strong:" + ",".join(title_strong[:3]) + " + router:" + ",".join(router_hits[:2])]}
+                # Rule 3: 2+ strong_hits + login + router
+                if len(strong_hits) >= 2:
                     return {"vendor_id":"generic_cellular","vendor":"Generic Cellular Router",
                             "scheme":scheme,"url":base,"title":_extract_title(r.text),
                             "model":"","oem":"","rtver":"","pn":"",
-                            "reasons":["cellular:" + ",".join(strong_hits[:3]),
-                                       "router:" + ",".join(router_hits[:3])]}
-                # Case B: 2+ medium + 2+ router
-                if len(medium_hits) >= 2 and len(router_hits) >= 2:
+                            "reasons":["strong:" + ",".join(strong_hits[:3]) + " + router:" + ",".join(router_hits[:2])]}
+                # Rule 4: 3+ medium + 3+ router
+                if len(medium_hits) >= 3 and len(router_hits) >= 3:
                     return {"vendor_id":"generic_cellular","vendor":"Generic Cellular Router",
                             "scheme":scheme,"url":base,"title":_extract_title(r.text),
                             "model":"","oem":"","rtver":"","pn":"",
-                            "reasons":["cellular:" + ",".join(medium_hits[:3]),
-                                       "router:" + ",".join(router_hits[:3])]}
+                            "reasons":["medium:" + ",".join(medium_hits[:3]) + " + router:" + ",".join(router_hits[:3])]}
             except Exception: continue
     return None
