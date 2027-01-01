@@ -2315,12 +2315,13 @@ async def start_wolf_scan(file: UploadFile = File(...), ports_file: UploadFile =
     raw = await file.read()
     lines = [ln.strip() for ln in raw.decode("utf-8","ignore").splitlines() if ln.strip() and not ln.startswith("#")]
     if not lines: raise HTTPException(400, "Empty IPs file")
-    ips = []
+    ip_only = []
+    ip_with_port = []
     for line in lines:
         if "/" in line:
             try:
                 net = ipaddress.ip_network(line, strict=False)
-                ips.extend(str(ip) for ip in net.hosts())
+                ip_only.extend(str(ip) for ip in net.hosts())
             except Exception: pass
         elif "-" in line and "." in line and ":" not in line:
             try:
@@ -2333,10 +2334,17 @@ async def start_wolf_scan(file: UploadFile = File(...), ports_file: UploadFile =
                         lo = str(s_ip).rsplit(".",1)[0]
                         e_ip = ipaddress.ip_address(f"{lo}.{e_str}")
                     for ipi in range(int(s_ip), int(e_ip)+1):
-                        ips.append(str(ipaddress.ip_address(ipi)))
+                        ip_only.append(str(ipaddress.ip_address(ipi)))
             except Exception: pass
-        elif ":" in line: ips.append(line.split(":")[0])
-        else: ips.append(line)
+        elif ":" in line:
+            try:
+                ip_part, port_part = line.rsplit(":", 1)
+                port_int = int(port_part)
+                if 1 <= port_int <= 65535:
+                    ip_with_port.append((ip_part.strip(), port_int))
+            except Exception: pass
+        else:
+            ip_only.append(line)
     ports = []
     if ports_file and ports_file.filename:
         praw = await ports_file.read()
@@ -2346,8 +2354,14 @@ async def start_wolf_scan(file: UploadFile = File(...), ports_file: UploadFile =
                     pn = int(pp)
                     if 1 <= pn <= 65535: ports.append(pn)
                 except Exception: pass
-    if not ports: ports = [80, 443]
-    targets = [(ip, port) for ip in ips for port in ports]
+    targets = list(ip_with_port)
+    if ports:
+        for ip in ip_only:
+            for port in ports:
+                targets.append((ip, port))
+    else:
+        for ip in ip_only:
+            targets.append((ip, 80))
     if not targets: raise HTTPException(400, "No valid targets")
     timeout = max(1, min(timeout, 30)); threads = max(1, min(threads, 100))
     do_probe = False  # disabled — detection only
