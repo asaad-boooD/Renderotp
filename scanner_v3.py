@@ -1,12 +1,35 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""scanner_v3 — Detection from original tabs (BCS SCAN + LuCI Scan + Moxa)"""
+"""
+scanner_v3 — Detection Scanner
+Order: BCS/Milesight → Cudy → LuCI → Moxa → Generic Cellular
+"""
+import re
 import socket
 import requests
 import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# ===== BCS SCAN (exact) =====
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+HEADERS_HTML = {
+    "User-Agent": UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Connection": "close",
+}
+
+def _extract_title(html):
+    try:
+        low = html.lower()
+        if "<title>" in low:
+            si = low.find("<title>") + 7
+            ei = low.find("</title>", si)
+            if ei > si:
+                return html[si:ei].strip()[:80]
+    except Exception:
+        pass
+    return ""
+
+# ===== BCS / Milesight =====
 BCS_KNOWN_MODELS = {"UR32","UR32L","UR35","UR41","UR75","UR75S","UF51","UR32X","BCS","BCS-R4GDS"}
 BCS_KNOWN_OEM = {"4801","0000","0001","4800","4802"}
 BCS_KNOWN_PN = ("L04","L05","L07","L08","MS","UR")
@@ -50,17 +73,76 @@ def _bcs_probe(ip, port, timeout=4):
             except Exception: data = {}
             if not _bcs_is_milesight(data, text): continue
             return {"vendor_id":"milesight","vendor":"Milesight UR / BCS","scheme":scheme,"url":base,
-                    "model":data.get("model",""),"oem":data.get("oem",""),"rtver":data.get("rtver",""),"pn":data.get("pn","")}
+                    "model":data.get("model",""),"oem":data.get("oem",""),"rtver":data.get("rtver",""),"pn":data.get("pn",""),
+                    "title":data.get("model","") or "Milesight"}
         except Exception: continue
     return None
 
-# ===== LuCI Scan (exact) =====
-LUCI_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Connection": "close",
+# ===== Cudy LTE SMS =====
+CUDY_MODELS = {
+    "lt700v": "LT700V",
+    "lt700": "LT700",
+    "lt500": "LT500",
+    "lt400v": "LT400V",
+    "lt400": "LT400",
+    "lt450v": "LT450V",
+    "lt450": "LT450",
+    "lt300": "LT300",
+    "lt18p": "LT18P",
+    "lt18": "LT18",
+    "lt15": "LT15",
+    "lt12": "LT12",
+    "lt11": "LT11",
 }
 
+def _cudy_probe(ip, port, timeout=4):
+    for scheme in ("http", "https"):
+        base = f"{scheme}://{ip}:{port}"
+        try:
+            sess = requests.Session()
+            sess.verify = False
+            sess.headers.update({"User-Agent": UA, "Connection": "close"})
+            r = sess.get(f"{base}/cgi-bin/luci/", timeout=timeout, allow_redirects=True)
+            if r.status_code not in (200, 302, 401, 403): continue
+            text = (r.text or "").lower()
+            title = _extract_title(r.text) or ""
+            title_low = title.lower()
+            is_cudy = False
+            model_found = ""
+            reasons = []
+            for key, name in CUDY_MODELS.items():
+                if key in title_low or key in text:
+                    is_cudy = True
+                    model_found = name
+                    reasons.append("model:" + name)
+                    break
+            if not is_cudy and ("cudy" in title_low or "cudy" in text):
+                is_cudy = True
+                reasons.append("cudy-brand")
+            if not is_cudy and "gcom" in text:
+                is_cudy = True
+                reasons.append("gcom")
+            if not is_cudy and re.search(r"git-23\.\d+\.\d+", text):
+                is_cudy = True
+                reasons.append("firmware-git-23")
+            if not is_cudy and re.search(r"live\s*live", text) and ("4g" in text or "lte" in text or "sim" in text):
+                is_cudy = True
+                reasons.append("live-fw")
+            if not is_cudy:
+                try:
+                    r2 = sess.get(f"{base}/cgi-bin/luci/admin/network/gcom/sms", timeout=timeout, allow_redirects=False)
+                    if r2.status_code in (200, 302, 401, 403):
+                        is_cudy = True
+                        reasons.append("gcom-sms-path")
+                except Exception: pass
+            if is_cudy:
+                return {"vendor_id":"cudy","vendor":("Cudy " + model_found).strip() if model_found else "Cudy LTE",
+                        "scheme":scheme,"url":base,"title":title,"model":model_found,"oem":"","rtver":"","pn":"",
+                        "reasons":reasons}
+        except Exception: continue
+    return None
+
+# ===== LuCI =====
 def _luci_port_open(ip, port, timeout):
     try:
         with socket.create_connection((ip, port), timeout=timeout): return True
@@ -71,19 +153,16 @@ def _luci_probe(ip, port, timeout=4):
     scheme = "https" if port == 443 else "http"
     base = f"{scheme}://{ip}:{port}"
     session = requests.Session()
-    session.headers.update(LUCI_HEADERS)
+    session.headers.update(HEADERS_HTML)
     session.verify = False
     try:
         r = session.get(f"{base}/cgi-bin/luci", timeout=timeout, allow_redirects=True)
         if r.status_code not in (200, 302, 401, 403): return None
         text = r.text or ""
         low = text.lower()
-        title = ""
-        if "<title>" in low:
-            si = low.find("<title>") + 7
-            ei = low.find("</title>", si)
-            if ei > si: title = text[si:ei].strip()[:55]
-        is_target = False; reasons = []
+        title = _extract_title(text)
+        is_target = False
+        reasons = []
         if "luci_username" in low and "luci-static/bootstrap" in low:
             is_target = True; reasons.append("luci-form")
         if "cellular status" in low or ("cellular" in low and "strength" in low):
@@ -92,10 +171,10 @@ def _luci_probe(ip, port, timeout=4):
         if "cm685" in low: reasons.append("CM685")
         if not is_target: return None
         return {"vendor_id":"luci","vendor":"OpenWrt LuCI","scheme":scheme,"url":base,
-                "title":title,"reasons":reasons,"model":"","oem":"","rtver":"","pn":""}
+                "title":title,"model":"","oem":"","rtver":"","pn":"","reasons":reasons}
     except Exception: return None
 
-# ===== Moxa OnCell (fingerprint only) =====
+# ===== Moxa OnCell =====
 MOXA_STRINGS = ["moxa oncell","oncell 3120","oncell g3150","oncell g3110","3120-lte"]
 
 def _moxa_probe(ip, port, timeout=4):
@@ -104,84 +183,28 @@ def _moxa_probe(ip, port, timeout=4):
         try:
             sess = requests.Session()
             sess.verify = False
-            sess.headers.update({
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Connection": "close",
-            })
+            sess.headers.update(HEADERS_HTML)
             r = sess.get(f"{base}/Login.asp", timeout=timeout, allow_redirects=True)
             if r.status_code != 200: continue
             text = r.text or ""
             low = text.lower()
-            title = ""
-            if "<title>" in low:
-                si = low.find("<title>") + 7
-                ei = low.find("</title>", si)
-                if ei > si: title = text[si:ei].strip()[:80]
+            title = _extract_title(text)
             is_moxa = False
             if any(sig in low for sig in MOXA_STRINGS): is_moxa = True
-            if not is_moxa:
-                if 'name="username"' in low and 'name="password"' in low and 'name="submit"' in low:
-                    server = (r.headers.get("Server","") or "").lower()
-                    if "goahead" in server: is_moxa = True
+            if not is_moxa and 'name="username"' in low and 'name="password"' in low and 'name="submit"' in low:
+                server = (r.headers.get("Server","") or "").lower()
+                if "goahead" in server: is_moxa = True
             if not is_moxa: continue
             return {"vendor_id":"moxa","vendor":"Moxa OnCell","scheme":scheme,"url":base,
-                    "title":title,"model":"","oem":"","rtver":"","pn":""}
+                    "title":title,"model":"","oem":"","rtver":"","pn":"","reasons":["moxa-oncell"]}
         except Exception: continue
     return None
 
-# ===== UNIFIED =====
-def scan_target(ip, port, timeout=4):
-    r = _bcs_probe(ip, port, timeout)
-    if r: return r
-    r = _luci_probe(ip, port, timeout)
-    if r: return r
-    r = _moxa_probe(ip, port, timeout)
-    if r: return r
-    r = _generic_cellular_probe(ip, port, timeout)
-    if r: return r
-    return None
-
-
-# ===== GENERIC CELLULAR ROUTER (SMS / LTE / SIM / cellular) =====
-GENERIC_STRONG = [
-    "imsi", "imei", "iccid", "apn",
-    "cellular status", "cellular router",
-    "lte router", "4g router", "3g router",
-    "sim card", "sim status", "sim1", "sim2",
-    "sms inbox", "sms outbox", "sms center",
-    "sms gateway", "send sms", "sms send",
-    "wwan", "hspa", "umts",
-    "cellular signal", "signal strength",
-    "modem status", "network status sim",
-]
-GENERIC_MEDIUM = [
-    "lte", "4g", "3g", "cellular", "sms", "sim", "modem", "wwan",
-]
-GENERIC_NOISE = ["animal","game","play","casino","porn","xxx","adult","news","blog","forum","wiki","shop","store","blog","article"]
-
-GENERIC_ALARM_EXCLUDE = [
-    "satel", "integra", "versa", "perfecta", "ethm-1",
-    "alarm", "control panel", "zone", "partition",
-    "dloadx", "int-gsm", "monitoring", "pco",
-    "paradox", "dsc ", "honeywell", "ajax",
-]
-
-GENERIC_ROUTER = [
-    "login", "password", "admin", "router", "gateway",
-    "wan", "lan", "dhcp", "wireless", "wifi",
-    "firmware", "status", "settings", "configuration",
-]
-
-def _extract_title(html):
-    try:
-        low = html.lower()
-        if "<title>" in low:
-            si = low.find("<title>") + 7
-            ei = low.find("</title>", si)
-            if ei > si: return html[si:ei].strip()[:80]
-    except Exception: pass
-    return ""
+# ===== Generic Cellular =====
+GENERIC_STRONG = ["cellular router","lte router","4g router","3g router","cellular status","sms inbox","sms outbox","sim card","sim status","modem status","sms gateway","send sms","cellular signal"]
+GENERIC_MEDIUM = ["lte","4g","3g","cellular","sms","sim","modem","wwan"]
+GENERIC_ALARM_EXCLUDE = ["satel","integra","versa","perfecta","ethm-1","alarm","control panel","zone","partition","dloadx","int-gsm","monitoring","pco","paradox","dsc ","honeywell","ajax"]
+GENERIC_NOISE = ["animal","game","casino","porn","xxx","adult","news","blog","forum","wiki","shop","store","article"]
 
 def _generic_cellular_probe(ip, port, timeout=4):
     for scheme in ("http", "https"):
@@ -190,69 +213,64 @@ def _generic_cellular_probe(ip, port, timeout=4):
             try:
                 sess = requests.Session()
                 sess.verify = False
-                sess.headers.update({
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "Connection": "close",
-                })
+                sess.headers.update(HEADERS_HTML)
                 r = sess.get(f"{base}{path}", timeout=timeout, allow_redirects=True)
                 if r.status_code != 200: continue
                 text = (r.text or "").lower()
                 if len(text) < 200: continue
-                # ===== EXCLUSIONS =====
-                if any(ex in text for ex in GENERIC_ALARM_EXCLUDE):
-                    continue
-                if any(ex in text[:800] for ex in GENERIC_NOISE):
-                    continue
-                # Must have a real login form (password field)
-                has_password_field = (
-                    'type="password"' in text or
-                    "type='password'" in text or
-                    'name="password"' in text or
-                    "name='password'" in text or
+                if any(ex in text for ex in GENERIC_ALARM_EXCLUDE): continue
+                if any(ex in text[:800] for ex in GENERIC_NOISE): continue
+                has_password = (
+                    'type="password"' in text or "type='password'" in text or
+                    'name="password"' in text or "name='password'" in text or
                     'name="passwd"' in text
                 )
-                if not has_password_field:
-                    continue
-                # ===== ROUTER INDICATORS (must have 2+) =====
+                if not has_password: continue
                 strong_router = ["router","gateway","admin","wan","firmware","apn","dhcp","wlan","wireless"]
                 router_hits = [kw for kw in strong_router if kw in text]
-                if len(router_hits) < 2:
-                    continue
-                # ===== CELLULAR SIGNALS =====
+                if len(router_hits) < 2: continue
                 title_low = _extract_title(r.text).lower()
                 very_specific = [kw for kw in ("imsi","imei","iccid") if kw in text]
-                strong_hits = [kw for kw in ("cellular router","lte router","4g router","3g router",
-                    "cellular status","sms inbox","sms outbox","sim card","sim status",
-                    "modem status","sms gateway","send sms","cellular signal") if kw in text]
-                medium_hits = [kw for kw in ("lte","4g","3g","cellular","sms","sim","modem","wwan") if kw in text]
-                title_strong = [kw for kw in ("cellular router","lte router","4g router","3g router",
-                    "sms gateway","cellular status") if kw in title_low]
-                title_medium = [kw for kw in ("lte","4g","3g","cellular","sms","sim","modem") if kw in title_low]
-                # ===== DECISION RULES =====
-                # Rule 1: very-specific (imsi/imei/iccid) + login + router
+                strong_hits = [kw for kw in GENERIC_STRONG if kw in text]
+                medium_hits = [kw for kw in GENERIC_MEDIUM if kw in text]
+                title_strong = [kw for kw in GENERIC_STRONG if kw in title_low]
+                # Rule 1: very-specific (imsi/imei/iccid)
                 if len(very_specific) >= 1:
                     return {"vendor_id":"generic_cellular","vendor":"Generic Cellular Router",
                             "scheme":scheme,"url":base,"title":_extract_title(r.text),
                             "model":"","oem":"","rtver":"","pn":"",
                             "reasons":["very-specific:" + ",".join(very_specific[:3])]}
-                # Rule 2: title_strong (cellular router/sms gateway in title) + login + router
+                # Rule 2: title_strong + router
                 if len(title_strong) >= 1:
                     return {"vendor_id":"generic_cellular","vendor":"Generic Cellular Router",
                             "scheme":scheme,"url":base,"title":_extract_title(r.text),
                             "model":"","oem":"","rtver":"","pn":"",
-                            "reasons":["title-strong:" + ",".join(title_strong[:3]) + " + router:" + ",".join(router_hits[:2])]}
-                # Rule 3: 2+ strong_hits + login + router
+                            "reasons":["title-strong:" + ",".join(title_strong[:3])]}
+                # Rule 3: 2+ strong hits
                 if len(strong_hits) >= 2:
                     return {"vendor_id":"generic_cellular","vendor":"Generic Cellular Router",
                             "scheme":scheme,"url":base,"title":_extract_title(r.text),
                             "model":"","oem":"","rtver":"","pn":"",
-                            "reasons":["strong:" + ",".join(strong_hits[:3]) + " + router:" + ",".join(router_hits[:2])]}
+                            "reasons":["strong:" + ",".join(strong_hits[:3])]}
                 # Rule 4: 3+ medium + 3+ router
                 if len(medium_hits) >= 3 and len(router_hits) >= 3:
                     return {"vendor_id":"generic_cellular","vendor":"Generic Cellular Router",
                             "scheme":scheme,"url":base,"title":_extract_title(r.text),
                             "model":"","oem":"","rtver":"","pn":"",
-                            "reasons":["medium:" + ",".join(medium_hits[:3]) + " + router:" + ",".join(router_hits[:3])]}
+                            "reasons":["medium:" + ",".join(medium_hits[:3])]}
             except Exception: continue
+    return None
+
+# ===== UNIFIED SCANNER =====
+def scan_target(ip, port, timeout=4):
+    r = _bcs_probe(ip, port, timeout)
+    if r: return r
+    r = _cudy_probe(ip, port, timeout)
+    if r: return r
+    r = _luci_probe(ip, port, timeout)
+    if r: return r
+    r = _moxa_probe(ip, port, timeout)
+    if r: return r
+    r = _generic_cellular_probe(ip, port, timeout)
+    if r: return r
     return None
