@@ -103,43 +103,33 @@ def _cudy_probe(ip, port, timeout=4):
             sess.verify = False
             sess.headers.update({"User-Agent": UA, "Connection": "close"})
             r = sess.get(f"{base}/cgi-bin/luci/", timeout=timeout, allow_redirects=True)
-            if r.status_code not in (200, 302, 401, 403): continue
+            if r.status_code not in (200, 302, 401, 403):
+                continue
             text = (r.text or "").lower()
             title = _extract_title(r.text) or ""
             title_low = title.lower()
-            is_cudy = False
             model_found = ""
-            reasons = []
             for key, name in CUDY_MODELS.items():
-                if key in title_low or key in text:
-                    is_cudy = True
+                pat = r'\b' + re.escape(key) + r'\b'
+                if re.search(pat, title_low) or re.search(pat, text):
                     model_found = name
-                    reasons.append("model:" + name)
                     break
-            if not is_cudy and ("cudy" in title_low or "cudy" in text):
-                is_cudy = True
-                reasons.append("cudy-brand")
-            if not is_cudy and "gcom" in text:
-                is_cudy = True
-                reasons.append("gcom")
-            if not is_cudy and re.search(r"git-23\.\d+\.\d+", text):
-                is_cudy = True
-                reasons.append("firmware-git-23")
-            if not is_cudy and re.search(r"live\s*live", text) and ("4g" in text or "lte" in text or "sim" in text):
-                is_cudy = True
-                reasons.append("live-fw")
-            if not is_cudy:
-                try:
-                    r2 = sess.get(f"{base}/cgi-bin/luci/admin/network/gcom/sms", timeout=timeout, allow_redirects=False)
-                    if r2.status_code in (200, 302, 401, 403):
-                        is_cudy = True
-                        reasons.append("gcom-sms-path")
-                except Exception: pass
-            if is_cudy:
-                return {"vendor_id":"cudy","vendor":("Cudy " + model_found).strip() if model_found else "Cudy LTE",
-                        "scheme":scheme,"url":base,"title":title,"model":model_found,"oem":"","rtver":"","pn":"",
-                        "reasons":reasons}
-        except Exception: continue
+            if not model_found:
+                continue
+            return {
+                "vendor_id": "cudy",
+                "vendor": "Cudy " + model_found,
+                "scheme": scheme,
+                "url": base,
+                "title": title,
+                "model": model_found,
+                "oem": "",
+                "rtver": "",
+                "pn": "",
+                "reasons": ["model:" + model_found],
+            }
+        except Exception:
+            continue
     return None
 
 # ===== LuCI =====
