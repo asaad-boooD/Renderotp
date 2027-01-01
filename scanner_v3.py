@@ -190,6 +190,81 @@ def _moxa_probe(ip, port, timeout=4):
         except Exception: continue
     return None
 
+
+# ===== QTECH QMO (Russian LTE CPE with SMS) =====
+QTECH_MODELS = {
+    "qmo-234": "QMO-234",
+    "qmo-225": "QMO-225",
+    "qmo-235": "QMO-235",
+    "qmo-242": "QMO-242",
+    "qmo-245": "QMO-245",
+}
+
+def _qtech_probe(ip, port, timeout=4):
+    for scheme in ("http", "https"):
+        base = f"{scheme}://{ip}:{port}"
+        for path in ("/", "/login.html", "/index.html"):
+            try:
+                sess = requests.Session()
+                sess.verify = False
+                sess.headers.update(HEADERS_HTML)
+                r = sess.get(f"{base}{path}", timeout=timeout, allow_redirects=True)
+                if r.status_code != 200:
+                    continue
+                text = r.text or ""
+                if len(text) < 100:
+                    continue
+                low = text.lower()
+                title = _extract_title(text)
+                title_low = title.lower()
+                is_qtech = False
+                model_found = ""
+                reasons = []
+                for key, name in QTECH_MODELS.items():
+                    if key in title_low:
+                        is_qtech = True
+                        model_found = name
+                        reasons.append("title-model:" + name)
+                        break
+                if not is_qtech and "qtech" in title_low:
+                    is_qtech = True
+                    reasons.append("title-brand:qtech")
+                if not is_qtech and "qtech" in low:
+                    is_qtech = True
+                    reasons.append("text-brand:qtech")
+                if not is_qtech:
+                    for key, name in QTECH_MODELS.items():
+                        if key in low:
+                            is_qtech = True
+                            model_found = name
+                            reasons.append("text-model:" + name)
+                            break
+                if not is_qtech and "qmo-" in low:
+                    is_qtech = True
+                    reasons.append("text-qmo")
+                if not is_qtech:
+                    ru_sms = ["функция sms", "новое сообщение", "ящик входящих сообщений", "черновики", "отправленные", "входящие"]
+                    ru_hits = [x for x in ru_sms if x in text]
+                    if len(ru_hits) >= 2:
+                        is_qtech = True
+                        reasons.append("ru-sms:" + ",".join(ru_hits[:3]))
+                if is_qtech:
+                    return {
+                        "vendor_id": "qtech",
+                        "vendor": ("QTECH " + model_found).strip() if model_found else "QTECH QMO",
+                        "scheme": scheme,
+                        "url": base,
+                        "title": title,
+                        "model": model_found,
+                        "oem": "",
+                        "rtver": "",
+                        "pn": "",
+                        "reasons": reasons,
+                    }
+            except Exception:
+                continue
+    return None
+
 # ===== Generic Cellular =====
 GENERIC_STRONG = ["cellular router","lte router","4g router","3g router","cellular status","sms inbox","sms outbox","sim card","sim status","modem status","sms gateway","send sms","cellular signal"]
 GENERIC_MEDIUM = ["lte","4g","3g","cellular","sms","sim","modem","wwan"]
@@ -256,6 +331,8 @@ def scan_target(ip, port, timeout=4):
     r = _bcs_probe(ip, port, timeout)
     if r: return r
     r = _cudy_probe(ip, port, timeout)
+    if r: return r
+    r = _qtech_probe(ip, port, timeout)
     if r: return r
     r = _luci_probe(ip, port, timeout)
     if r: return r
