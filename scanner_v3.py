@@ -138,4 +138,88 @@ def scan_target(ip, port, timeout=4):
     if r: return r
     r = _moxa_probe(ip, port, timeout)
     if r: return r
+    r = _generic_cellular_probe(ip, port, timeout)
+    if r: return r
+    return None
+
+
+# ===== GENERIC CELLULAR ROUTER (SMS / LTE / SIM / cellular) =====
+GENERIC_STRONG = [
+    "imsi", "imei", "iccid", "apn",
+    "cellular status", "cellular router",
+    "lte router", "4g router", "3g router",
+    "sim card", "sim status", "sim1", "sim2",
+    "sms inbox", "sms outbox", "sms center",
+    "sms gateway", "send sms", "sms send",
+    "wwan", "hspa", "umts",
+    "cellular signal", "signal strength",
+    "modem status", "network status sim",
+]
+GENERIC_MEDIUM = [
+    "lte", "4g", "3g", "cellular", "sms", "sim", "modem", "wwan",
+]
+GENERIC_ROUTER = [
+    "login", "password", "admin", "router", "gateway",
+    "wan", "lan", "dhcp", "wireless", "wifi",
+    "firmware", "status", "settings", "configuration",
+]
+
+def _extract_title(html):
+    try:
+        low = html.lower()
+        if "<title>" in low:
+            si = low.find("<title>") + 7
+            ei = low.find("</title>", si)
+            if ei > si: return html[si:ei].strip()[:80]
+    except Exception: pass
+    return ""
+
+def _generic_cellular_probe(ip, port, timeout=4):
+    for scheme in ("http", "https"):
+        base = f"{scheme}://{ip}:{port}"
+        for path in ("/", "/login.html", "/index.html", "/login"):
+            try:
+                sess = requests.Session()
+                sess.verify = False
+                sess.headers.update({
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Connection": "close",
+                })
+                r = sess.get(f"{base}{path}", timeout=timeout, allow_redirects=True)
+                if r.status_code != 200: continue
+                text = (r.text or "").lower()
+                if len(text) < 100: continue
+                strong_hits = [kw for kw in GENERIC_STRONG if kw in text]
+                medium_hits = [kw for kw in GENERIC_MEDIUM if kw in text]
+                router_hits = [kw for kw in GENERIC_ROUTER if kw in text]
+                # Case A: strong cellular + at least 1 router indicator
+                if len(strong_hits) >= 1 and len(router_hits) >= 1:
+                    return {
+                        "vendor_id": "generic_cellular",
+                        "vendor": "Generic Cellular Router",
+                        "scheme": scheme,
+                        "url": base,
+                        "title": _extract_title(r.text),
+                        "model": "",
+                        "oem": "",
+                        "rtver": "",
+                        "pn": "",
+                        "reasons": ["cellular:" + ",".join(strong_hits[:3]), "router:" + ",".join(router_hits[:3])],
+                    }
+                # Case B: 2+ medium + 2+ router
+                if len(medium_hits) >= 2 and len(router_hits) >= 2:
+                    return {
+                        "vendor_id": "generic_cellular",
+                        "vendor": "Generic Cellular Router",
+                        "scheme": scheme,
+                        "url": base,
+                        "title": _extract_title(r.text),
+                        "model": "",
+                        "oem": "",
+                        "rtver": "",
+                        "pn": "",
+                        "reasons": ["cellular:" + ",".join(medium_hits[:3]), "router:" + ",".join(router_hits[:3])],
+                    }
+            except Exception: continue
     return None
